@@ -101,6 +101,7 @@ type ToolCatalogEntry = {
   description: string;
   summary?: string;
   input_schema?: unknown;
+  file_write_outputs?: unknown;
   annotations?: {
     title?: string;
     readOnlyHint?: boolean;
@@ -400,6 +401,7 @@ export function registerHttpApiRoutes(
           description: tool.description || tool.summary || "",
           summary: tool.summary,
           input_schema: tool.schema,
+          ...(tool.file_write_outputs !== undefined ? { file_write_outputs: tool.file_write_outputs } : {}),
           ...(tool.annotations ? { annotations: tool.annotations } : {}),
           ...computeSecurityAnnotation(pkg.id, pkg, extractRawToolId(tool.tool_id)),
         }));

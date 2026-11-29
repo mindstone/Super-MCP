@@ -4,7 +4,7 @@ import type {
   CatalogRefreshScheduler,
   CatalogView,
 } from "../catalog.js";
-import { getDiscoveryPackageState } from "../catalogFormatters.js";
+import { getCatalogWriteOutputs, getDiscoveryPackageState } from "../catalogFormatters.js";
 import type { PackageRegistry } from "../registry.js";
 import { resolveToolTarget } from "../toolTargetResolution.js";
 import {
@@ -258,6 +258,7 @@ export async function handleGetToolDetails(
           schemaStaleNotes.set(noteKey, noteEntry);
         }
 
+        const writeOutputs = getCatalogWriteOutputs(packageId, cachedTool.tool);
         const toolInfo: ResultEntry = {
           package_id: packageId,
           tool_id: req.responseToolId,
@@ -277,6 +278,7 @@ export async function handleGetToolDetails(
                 },
               }
             : {}),
+          ...(writeOutputs !== undefined ? { file_write_outputs: writeOutputs } : {}),
           args_skeleton: cachedTool.argsSkeleton,
           schema_hash: cachedTool.schemaHash,
           schema: cachedTool.tool.inputSchema,

@@ -5,13 +5,13 @@ import type { RequestHandlerExtra } from '@modelcontextprotocol/sdk/shared/proto
 import { ErrorCode, McpError, type Request, type Notification, type Progress } from '@modelcontextprotocol/sdk/types.js';
 import path from 'node:path';
 import { getLogger } from './logging.js';
+import { invocationSchema, locationSchema, type WriteMode } from './fileProtocolSchemas.js';
+export { invocationSchema, locationSchema } from './fileProtocolSchemas.js';
 
 export const FILE_READ_MODES = { experimental: { 'files/readModes': { version: 1 } } };
 export const DECLARED_FORWARDING = 'files/forwardedInputs';
-export const locationSchema = z.array(z.union([z.string(), z.number().int().nonnegative()]));
 export const readOperandSchema = z.object({ location: locationSchema, rawPath: z.string(), resolvedPath: z.string().refine(path.isAbsolute) }).strict();
 export const allowedReadSchema = z.object({ location: locationSchema, rawPath: z.string(), canonicalPath: z.string().refine(path.isAbsolute) }).strict();
-export const invocationSchema = z.object({ version: z.literal(1), invocationId: z.string().min(1) }).strict();
 export const authorizeReadsRequestSchema = RequestSchema.extend({
   method: z.literal('files/authorizeReads'),
   params: invocationSchema.extend({ operands: z.array(readOperandSchema) }),
@@ -38,7 +38,7 @@ export interface ConnectorDispatchEvidence { started: boolean }
 export type ToolDispatchContext = ProgressContext & { connectorDispatch?: ConnectorDispatchEvidence } & (
   | { kind: 'standalone'; signal?: AbortSignal; metadata?: Record<string, unknown> }
   | ({ kind: 'origin'; authority: unknown; metadata?: Record<string, unknown> } & OriginExtra));
-export interface ChildToolCallContext extends ProgressContext { readMode: ReadMode | 'unnegotiated'; metadata?: Record<string, unknown>; signal?: AbortSignal; connectorDispatch?: ConnectorDispatchEvidence }
+export interface ChildToolCallContext extends ProgressContext { writeMode?: WriteMode; readMode: ReadMode | 'unnegotiated'; metadata?: Record<string, unknown>; signal?: AbortSignal; connectorDispatch?: ConnectorDispatchEvidence }
 export const standaloneDispatch: ToolDispatchContext = { kind: 'standalone' };
 
 export function matchesFileVersion(value: unknown): boolean {

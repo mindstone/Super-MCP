@@ -1,3 +1,5 @@
+import { writeOutputsSchema } from './fileWriteProtocol.js';
+import { getLogger } from './logging.js';
 import type {
   CachedTool,
   CatalogPackageMetadata,
@@ -109,6 +111,16 @@ export function buildPackageSummary(
   return summarizePackage(packageConfig, tools.map((cachedTool) => cachedTool.tool));
 }
 
+/** Discovery isolates a malformed tool declaration; dispatch still validates strictly. */
+export function getCatalogWriteOutputs(packageId: string, tool: CachedTool['tool']) {
+  const raw = tool._meta?.['files/writeOutputs'];
+  if (raw === undefined) return undefined;
+  const parsed = writeOutputsSchema.safeParse(raw);
+  if (parsed.success) return parsed.data;
+  getLogger().warn({ packageId, toolId: tool.name }, 'Ignoring malformed file write outputs declaration');
+  return undefined;
+}
+
 export function buildToolInfos(
   packageId: string,
   tools: readonly CachedTool[],
@@ -116,6 +128,7 @@ export function buildToolInfos(
 ): ToolInfo[] {
   return tools.map((cachedTool) => {
     const namespacedId = `${packageId}__${cachedTool.tool.name}`;
+    const writeOutputs = getCatalogWriteOutputs(packageId, cachedTool.tool);
     return {
       package_id: packageId,
       tool_id: namespacedId,
@@ -125,6 +138,7 @@ export function buildToolInfos(
         : undefined,
       summary: options.summarize ? cachedTool.summary : undefined,
       args_skeleton: options.summarize ? cachedTool.argsSkeleton : undefined,
+      ...(writeOutputs !== undefined ? { file_write_outputs: writeOutputs } : {}),
       schema_hash: cachedTool.schemaHash,
       schema: options.include_schemas ? cachedTool.tool.inputSchema : undefined,
       ...(cachedTool.tool?.annotations

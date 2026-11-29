@@ -546,6 +546,7 @@ export class Catalog implements CatalogView {
         // parameter names but must still mark the package as changed, so
         // consumers that store schemas per package refresh them.
         cachedTool.schemaHash || "",
+        ...(cachedTool.tool?._meta?.['files/writeOutputs'] !== undefined ? [JSON.stringify(cachedTool.tool._meta['files/writeOutputs'])] : []),
       ].join(":");
     }).sort();
 

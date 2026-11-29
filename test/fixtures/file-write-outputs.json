@@ -1,0 +1,153 @@
+[
+  {
+    "name": "single",
+    "args": {
+      "file": "out.txt"
+    },
+    "outputs": [
+      {
+        "selector": [
+          "file"
+        ],
+        "target": "file",
+        "expandTilde": false
+      }
+    ],
+    "expected": [
+      {
+        "location": [
+          "file"
+        ],
+        "rawPath": "out.txt",
+        "target": "file",
+        "expandTilde": false
+      }
+    ]
+  },
+  {
+    "name": "nested arrays",
+    "args": {
+      "jobs": [
+        {
+          "out": "a"
+        },
+        {
+          "out": "b"
+        },
+        {
+          "out": ""
+        },
+        {}
+      ]
+    },
+    "outputs": [
+      {
+        "selector": [
+          "jobs",
+          "*",
+          "out"
+        ],
+        "target": "parent",
+        "expandTilde": true
+      }
+    ],
+    "expected": [
+      {
+        "location": [
+          "jobs",
+          0,
+          "out"
+        ],
+        "rawPath": "a",
+        "target": "parent",
+        "expandTilde": true
+      },
+      {
+        "location": [
+          "jobs",
+          1,
+          "out"
+        ],
+        "rawPath": "b",
+        "target": "parent",
+        "expandTilde": true
+      }
+    ]
+  },
+  {
+    "name": "missing optional",
+    "args": {},
+    "outputs": [
+      {
+        "selector": [
+          "file"
+        ],
+        "target": "file",
+        "expandTilde": false
+      }
+    ],
+    "expected": []
+  },
+  {
+    "name": "empty or nonstring",
+    "args": {
+      "jobs": [
+        null,
+        0,
+        false,
+        "",
+        "~//foo",
+        "../x"
+      ]
+    },
+    "outputs": [
+      {
+        "selector": [
+          "jobs",
+          "*"
+        ],
+        "target": "file",
+        "expandTilde": true
+      }
+    ],
+    "expected": [
+      {
+        "location": [
+          "jobs",
+          4
+        ],
+        "rawPath": "~//foo",
+        "target": "file",
+        "expandTilde": true
+      },
+      {
+        "location": [
+          "jobs",
+          5
+        ],
+        "rawPath": "../x",
+        "target": "file",
+        "expandTilde": true
+      }
+    ]
+  },
+  {
+    "name": "root string",
+    "args": "~/voice",
+    "outputs": [
+      {
+        "selector": [],
+        "target": "file",
+        "expandTilde": true
+      }
+    ],
+    "expected": [
+      {
+        "location": [],
+        "rawPath": "~/voice",
+        "target": "file",
+        "expandTilde": true
+      }
+    ]
+  }
+]

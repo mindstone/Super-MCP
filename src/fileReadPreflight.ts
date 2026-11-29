@@ -1,3 +1,4 @@
+import { childWriteMode, getWriteOutputs } from './fileWriteProtocol.js';
 import os from 'node:os';
 import path from 'node:path';
 import { realpathSync } from 'node:fs';
@@ -20,7 +21,7 @@ export function childProcessCwd(configured: string | undefined, platform: NodeJS
 }
 
 /** Only local subprocess declarations can describe files on this filesystem. */
-export async function preflightLocalTool(client: McpClient, config: PackageConfig, name: string, args: unknown, context: ToolDispatchContext): Promise<{ args: unknown; context: ChildToolCallContext }> {
+async function preflightLocalReads(client: McpClient, config: PackageConfig, name: string, args: unknown, context: ToolDispatchContext): Promise<{ args: unknown; context: ChildToolCallContext }> {
   assertDispatchActive(context);
   if (config.transport !== 'stdio') return { args, context: childCallContext(context) };
   const mode = { version: 1 as const, mode: 'standalone' as const };
@@ -68,4 +69,17 @@ export function calculateInputBases(connectorCwd: string, env: NodeJS.ProcessEnv
     temp: platform === 'win32' ? env.TEMP || env.TMP || (env.SYSTEMROOT || env.SystemRoot || env.windir) + '\\temp'
       : env.TMPDIR || env.TMP || env.TEMP || '/tmp',
   };
+}
+
+/** Preserve the read wire and standalone arguments; write authority is an additive negotiated sibling. */
+export async function preflightLocalTool(client: McpClient, config: PackageConfig, name: string, args: unknown, context: ToolDispatchContext): Promise<{ args: unknown; context: ChildToolCallContext }> {
+  assertDispatchActive(context);
+  // Only a host that sent destinations needs the tool's declaration; otherwise skip the metadata lookup.
+  const writeMode = config.transport === 'stdio' && client.supportsFileWriteModes?.()
+    ? context.metadata?.['files/writeDestinations'] === undefined
+      ? { version: 1 as const, mode: 'standalone' as const }
+      : childWriteMode(args, getWriteOutputs(await client.getToolMetadata?.(name, childCallContext(context))), context)
+    : undefined;
+  const result = await preflightLocalReads(client, config, name, args, context);
+  return writeMode ? { ...result, context: { ...result.context, writeMode } } : result;
 }

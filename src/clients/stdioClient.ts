@@ -1,6 +1,7 @@
 import { RequestQueueProgress } from './requestQueueProgress.js';
 import type { InputBases } from '../fileReadInputs.js';
 import { effectiveInputBases } from '../fileReadPreflight.js';
+import { FILE_WRITE_MODES } from '../fileWriteProtocol.js';
 import { FILE_READ_MODES, relayToolProgress, type ChildToolCallContext } from '../fileReadProtocol.js';
 import { ErrorCode, McpError, type ListResourcesResult } from "@modelcontextprotocol/sdk/types.js";
 import { exec } from "child_process";
@@ -478,7 +479,7 @@ export class StdioMcpClient implements McpClient {
     // We'll initialize the client and transport in connect()
     this.client = new Client(
       getMcpClientInfo(),
-      { capabilities: FILE_READ_MODES }
+      { capabilities: { experimental: { ...FILE_READ_MODES.experimental, ...FILE_WRITE_MODES.experimental } } }
     );
     
     // Placeholder transport - will be replaced in connect()
@@ -908,6 +909,11 @@ export class StdioMcpClient implements McpClient {
     } finally { progress?.dispose(); }
   }
 
+  supportsFileWriteModes(): boolean {
+    const capability = this.client?.getServerCapabilities?.()?.experimental?.['files/writeModes'];
+    return !!capability && typeof capability === 'object' && 'version' in capability && capability.version === 1;
+  }
+
   private toolMetadata = new Map<string, Record<string, unknown> | undefined>();
 
   async getToolMetadata(name: string, waiting?: ChildToolCallContext): Promise<Record<string, unknown> | undefined> {
@@ -971,7 +977,7 @@ export class StdioMcpClient implements McpClient {
           return this.client.callTool({
             name,
             arguments: args || {},
-            _meta: { "files/readMode": readMode },
+            _meta: { "files/readMode": readMode, ...(context.writeMode && this.supportsFileWriteModes() ? { "files/writeMode": context.writeMode } : {}) },
           }, undefined, {
             timeout,
             ...options,

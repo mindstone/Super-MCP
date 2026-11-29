@@ -167,6 +167,7 @@ export interface ToolInfo {
   args_skeleton?: any;
   schema_hash: string;
   schema?: any;
+  file_write_outputs?: unknown;
   /** MCP spec tool annotations (behavioral hints from upstream server) */
   annotations?: {
     title?: string;
@@ -391,6 +392,7 @@ export interface McpClient {
   callTool(name: string, args: any, context: ChildToolCallContext): Promise<any>;
   getToolMetadata?(name: string, waiting?: ChildToolCallContext): Promise<Record<string, unknown> | undefined>;
   getFileInputBases?(): InputBases;
+  supportsFileWriteModes?(): boolean;
   close(): Promise<void>;
   /** `waiting`: the call this check comes before, told if the check has to wait in the connector's queue. */
   healthCheck?(waiting?: ChildToolCallContext): Promise<'ok' | 'error' | 'needs_auth'>;
