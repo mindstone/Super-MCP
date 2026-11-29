@@ -97,6 +97,7 @@ describe("materializeOutput mixed-content behavior", () => {
     expect(result?.result.preserved_text).toBe("Saved to: path.png");
     expect(result?.result.image_files).toHaveLength(1);
     expect(result?.result.image_files[0]).toMatch(/\.png$/);
+    expect(result?.result.preview_end).toBeUndefined(); // the whole text is already inline
 
     const savedImagePath = path.join(tempWorkspace, result!.result.image_files[0]);
     const savedImage = await fs.readFile(savedImagePath);
@@ -420,6 +421,9 @@ describe("materializeOutput mixed-content behavior", () => {
     expect(envelope.result.preview.length).toBeLessThanOrEqual(2_048);
     const savedText = await fs.readFile(path.join(tempWorkspace, envelope.result.text_file_path), "utf8");
     expect(savedText.endsWith(longText)).toBe(true);
+    // FOX-13381: the end of the saved text is in the view too.
+    expect(envelope.result.preview_end.length).toBeGreaterThan(0);
+    expect(savedText.endsWith(envelope.result.preview_end)).toBe(true);
     expect(response.content[1]).toEqual({
       type: "image",
       data: TINY_PNG_BASE64,

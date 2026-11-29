@@ -221,6 +221,21 @@ function previewOf(text: string, max = PREVIEW_MAX_CHARS): string {
   return text.slice(0, end);
 }
 
+const PREVIEW_END_MAX_CHARS = 1024;
+
+/**
+ * The last chars of `text` that `preview` (its first `previewLength` chars) does
+ * not already show, at most PREVIEW_END_MAX_CHARS, never starting on the low
+ * half of a surrogate pair. A next-page token or "more results" line usually
+ * follows the items, so the AI sees it here instead of guessing it (FOX-13381).
+ */
+function previewEndOf(text: string, previewLength: number): string {
+  let start = Math.max(previewLength, text.length - PREVIEW_END_MAX_CHARS);
+  const firstKept = text.charCodeAt(start);
+  if (start > previewLength && firstKept >= 0xdc00 && firstKept <= 0xdfff) start += 1;
+  return text.slice(start);
+}
+
 export interface ShortenedArgsEcho {
   status: "args_shortened";
   message: string;
@@ -389,6 +404,7 @@ function serializeForFile(
 
 // Names no tool: the host's own file tools differ (Rebel has no "Grep" tool).
 const SAVED_FILE_READ_HINT = "Read it in sections with offset and limit, or search it, using your file tools.";
+const SAVED_FILE_VIEW_HINT = "preview holds its start and preview_end its end; never guess a value neither shows (such as a next-page token): read it from the file.";
 
 async function saveImageFiles(
   imageBlocks: ImageContentBlock[],
@@ -608,7 +624,7 @@ export async function materializeOutput(
       : "";
     const archiveNote = `Full archive (${size_chars.toLocaleString()} chars, contains embedded image data — do NOT read it): ${relativePath}`;
     const mixedMessage = savedText && textRelativePath
-      ? `Tool returned text + ${imageFilePaths.length} image(s). The text (${savedText.fileContent.length.toLocaleString()} chars) is saved to workspace file: ${textRelativePath}. ${SAVED_FILE_READ_HINT}${imageListStr}\n${archiveNote}`
+      ? `Tool returned text + ${imageFilePaths.length} image(s). The text (${savedText.fileContent.length.toLocaleString()} chars) is saved to workspace file: ${textRelativePath}. ${SAVED_FILE_READ_HINT} ${SAVED_FILE_VIEW_HINT}${imageListStr}\n${archiveNote}`
       : preservedText
         ? `Tool returned text + ${imageFilePaths.length} image(s). The original text is in result.preserved_text below.${imageListStr}\n${archiveNote}`
         : `Tool returned ${imageFilePaths.length} image(s).${imageListStr}\nFull archive: ${relativePath}`;
@@ -625,7 +641,9 @@ export async function materializeOutput(
         estimated_tokens,
         preview: textPreview,
         preview_truncated: textPreview.length < previewSource.length,
-        ...(textRelativePath ? { text_file_path: textRelativePath } : { preserved_text: preservedText }),
+        ...(textRelativePath
+          ? { preview_end: previewEndOf(previewSource, textPreview.length), text_file_path: textRelativePath }
+          : { preserved_text: preservedText }),
         image_files: imageFilePaths,
         archive_path: relativePath,
       },
@@ -705,12 +723,17 @@ export async function materializeOutput(
 
   const result = {
     status: "materialized",
-    message: `Full output (${size_chars.toLocaleString()} chars) saved to workspace file: ${relativePath}. ${SAVED_FILE_READ_HINT}`,
+    message: `Full output (${size_chars.toLocaleString()} chars) saved to workspace file: ${relativePath}. ${SAVED_FILE_READ_HINT} ${SAVED_FILE_VIEW_HINT}`,
     file_path: relativePath,
     size_chars: size_chars,
     estimated_tokens: estimated_tokens,
     preview: preview,
-    preview_truncated: size_chars > PREVIEW_MAX_CHARS
+    preview_truncated: size_chars > PREVIEW_MAX_CHARS,
+    // A failed result has no next page, and its end can hold connector error
+    // details the AI is not shown inline; the AI reads the file if it needs them.
+    ...(isRecord(toolResult) && toolResult.isError === true
+      ? {}
+      : { preview_end: previewEndOf(fileContent, preview.length) }),
   };
 
   return {
