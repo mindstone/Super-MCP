@@ -63,7 +63,7 @@ vi.mock("../src/logging.js", () => ({
 }));
 
 const ENV_KEY = "SUPER_MCP_OAUTH_TOKEN_DIR";
-const TOKEN_URL = "https://auth.example.test/token";
+const TOKEN_URL = "https://auth.example.test/session-exchange";
 
 function authServerMetadata(): AuthorizationServerMetadata {
   return {
@@ -103,6 +103,7 @@ async function makeProcess(
 }> {
   const provider = new SimpleOAuthProvider(packageId, 5173);
   await provider.initialize();
+  provider.saveDiscoveryState({ authorizationServerUrl: "https://auth.example.test", authorizationServerMetadata: authServerMetadata() });
 
   const config = oauthHttpPackage(packageId);
   const client = new HttpMcpClient(packageId, config, {
@@ -259,7 +260,7 @@ describe("OAuth refresh-token rotation race (red harness)", () => {
       expires_in: 0,
     });
 
-    const endpoint = createMockTokenEndpoint({ initialRefreshToken: seedRefresh });
+    const endpoint = createMockTokenEndpoint({ initialRefreshToken: seedRefresh, tokenUrl: TOKEN_URL });
 
     const a = await makeProcess(packageId, endpoint);
     const b = await makeProcess(packageId, endpoint);
@@ -367,7 +368,7 @@ describe("OAuth refresh-token rotation race (red harness)", () => {
       expires_in: 0,
     });
 
-    const endpoint = createMockTokenEndpoint({ initialRefreshToken: seedRefresh });
+    const endpoint = createMockTokenEndpoint({ initialRefreshToken: seedRefresh, tokenUrl: TOKEN_URL });
 
     // Process A and Process B both load the seed token into memory.
     const a = await makeProcess(packageId, endpoint);
@@ -408,7 +409,7 @@ describe("OAuth refresh-token rotation race (red harness)", () => {
       expires_in: 0,
     });
 
-    const endpoint = createMockTokenEndpoint({ initialRefreshToken: seedRefresh });
+    const endpoint = createMockTokenEndpoint({ initialRefreshToken: seedRefresh, tokenUrl: TOKEN_URL });
     // The provider revoked the grant entirely (user disconnected the app, etc.).
     endpoint.revokeGrant();
 
@@ -532,7 +533,7 @@ describe("OAuth refresh-token rotation race (red harness)", () => {
 
     // Default expiresIn (3600) so the winner's rotated access token is valid,
     // letting every later contender short-circuit under the lock (no POST).
-    const endpoint = createMockTokenEndpoint({ initialRefreshToken: seedRefresh });
+    const endpoint = createMockTokenEndpoint({ initialRefreshToken: seedRefresh, tokenUrl: TOKEN_URL });
 
     const processes = await Promise.all(
       Array.from({ length: N }, () => makeProcess(packageId, endpoint)),

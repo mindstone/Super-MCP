@@ -1,3 +1,8 @@
+import { connectorRefreshFetchOutcome } from './refreshOutcome.js';
+import { TemporarilyUnavailableError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { getConnectorRenewalClient, renewalTokensFromDisk, type RenewalPermit, type RenewalOutcome } from "./connectorRenewalClient.js";
 import { countRefreshRefusal } from "./refreshRefusals.js";
 import * as fs from "fs/promises";
 import { OAuthTokensSchema } from "@modelcontextprotocol/sdk/shared/auth.js";
@@ -11,7 +16,10 @@ import {
 } from "./providers/simple.js";
 import { withTokenRefreshLock } from "./tokenRefreshLock.js";
 
+export const REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE = "This connector's service didn't respond just now. It'll retry automatically.";
 const logger = getLogger();
+const renewalOperations = new Map<string, { opId: string; publication?: { permit: RenewalPermit; outcome: RenewalOutcome } }>();
+
 
 // Treat an access token as "still valid" only if it has at least this much life
 // left, so we never short-circuit onto a token that expires mid-request.
@@ -270,214 +278,292 @@ export async function runRefreshTransaction(
       });
     }
 
-    // (3) Refresh genuinely needed. Present the FRESHEST on-disk refresh token
-    // (never the SDK-supplied possibly-stale one).
-    const diskRefreshToken: string | undefined =
-      typeof disk?.refresh_token === "string" ? disk.refresh_token : undefined;
-    const refreshTokenToSend = diskRefreshToken ?? supplied.refreshToken;
-    if (!refreshTokenToSend) {
-      // Nothing usable to refresh with — let the SDK's request go as-is and fail
-      // honestly.
-      return baseFetch(input, init);
-    }
-
-    // Record the attempt before consuming a single-use refresh token.
-    logger.info("Refresh transaction: presenting refresh token to server", {
-      package_id: packageId,
-      pid: process.pid,
-      presented_refresh: true,
-      source: diskRefreshToken ? "disk" : "sdk-supplied",
-    });
-
-    assertLockHealthy();
-    const requestInit = rewriteBodyWithRefreshToken(init, refreshTokenToSend);
-    const response = await baseFetch(input, requestInit);
-
-    const { invalidGrant, summary } = await isInvalidGrant(response);
-    if (!invalidGrant) {
-      if (!response.ok) {
-        // Some non-invalid_grant error (e.g. 5xx, network-level). Let the SDK see
-        // it verbatim — no persist, no marker change.
-        return response;
+    const client = getConnectorRenewalClient();
+    const identity = { provider: 'super-mcp' as const, relativePath: path.basename(tokenFilePath) };
+    let operation = renewalOperations.get(tokenFilePath);
+    if (!operation) { operation = { opId: randomUUID() }; renewalOperations.set(tokenFilePath, operation); }
+    const publish = async () => {
+      const publication = operation!.publication!;
+      const result = await client!.publishRefresh(identity, publication.permit, publication.outcome);
+      if (result !== 'wait') renewalOperations.delete(tokenFilePath);
+      return result;
+    };
+    let permit: RenewalPermit | undefined;
+    let outcome: RenewalOutcome = { kind: 'not_dispatched' };
+    if (client) {
+      if (operation.publication) {
+        const result = await publish();
+        if (result === 'needs_re_sign_in') {
+          await provider.clearTokensAndMarkNeedsReconnect({ error: 'invalid_grant' });
+        }
+        if (result !== 'published') throw new TemporarilyUnavailableError(REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE);
+        operation = { opId: randomUUID() }; renewalOperations.set(tokenFilePath, operation);
+      }
+      const admission = await client.beforeRefresh({ identity, opId: operation.opId,
+        tokens: { ...renewalTokensFromDisk(disk), refreshToken: disk?.refresh_token ?? supplied.refreshToken } }, rejectedAccessToken);
+      if (admission.kind === 'wait') {
+        if (admission.publication) { const { outcome, ...permit } = admission.publication; operation.publication = { permit, outcome }; }
+        if (disk?.access_token && disk.access_token !== rejectedAccessToken && (remainingLifetimeMs(disk) ?? 0) > 0) return synthesizeTokenResponse(disk);
+        throw new TemporarilyUnavailableError(REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE);
+      }
+      if (admission.kind === 'needs_re_sign_in') {
+        renewalOperations.delete(tokenFilePath);
+        await provider.clearTokensAndMarkNeedsReconnect({ error: 'invalid_grant' });
+        return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
+      }
+      if (admission.kind === 'current') {
+        renewalOperations.delete(tokenFilePath);
+        const persisted = await provider.persistRotatedTokensOrThrow({ access_token: admission.tokens.accessToken,
+          refresh_token: admission.tokens.refreshToken, token_type: disk?.token_type ?? 'Bearer',
+          ...(admission.tokens.expiresAt == null ? {} : { expires_in: Math.max(0, (admission.tokens.expiresAt - Date.now()) / 1000) }) });
+        await provider.clearNeedsReconnectMarker();
+        return tokenResponseFromBody(stripObtainedAtStamp(persisted));
+      }
+      if (admission.kind === 'permit') {
+        permit = admission.permit;
+        disk = { ...disk, refresh_token: admission.tokens.refreshToken ?? disk?.refresh_token };
+      } else renewalOperations.delete(tokenFilePath);
+    } else renewalOperations.delete(tokenFilePath);
+    const execute = async (): Promise<Response> => {
+      // (3) Refresh genuinely needed. Present the FRESHEST on-disk refresh token
+      // (never the SDK-supplied possibly-stale one).
+      const diskRefreshToken: string | undefined =
+        typeof disk?.refresh_token === "string" ? disk.refresh_token : undefined;
+      const refreshTokenToSend = diskRefreshToken ?? supplied.refreshToken;
+      if (!refreshTokenToSend) {
+        outcome = { kind: 'not_dispatched' };
+        // Nothing usable to refresh with — let the SDK's request go as-is and fail
+        // honestly.
+        return baseFetch(input, init);
       }
 
-      // SUCCESS: the server consumed the single-use refresh token and rotated.
-      // MA1 — persist the rotated token set ATOMICALLY UNDER THE HELD LOCK,
-      // BEFORE returning to the SDK. This closes the FM5 gap structurally: the
-      // winner's token is durable on disk before the lock releases, so a peer
-      // entering the critical section next can never read the old (now-consumed)
-      // token and replay it. (The SDK still calls saveTokens() afterwards; the
-      // stale-write guard makes that a no-op.)
-      //
-      // MA2 — persistRotatedTokensOrThrow() FAILS CLOSED: if the write fails
-      // after the server already consumed the token, we surface a hard error
-      // here (and flag reconnect) instead of letting the SDK report AUTHORIZED on
-      // an unpersisted rotation (a silent wedge next restart).
-      assertLockHealthy();
-      let rawBody: any;
-      try {
-        rawBody = await parseTokenResponseBody(response);
-      } catch (error) {
-        // The success response body could not be parsed. Don't claim success —
-        // surface it so the SDK does not treat an unreadable rotation as authed.
-        // Fail CLOSED like the schema-invalid path: the server returned 200 to our
-        // refresh POST, so the single-use refresh token was almost certainly
-        // consumed, and the response is unusable. Clear tokens + write the
-        // reconnect marker before throwing so the host surfaces a clean reconnect
-        // prompt instead of silently re-failing on a now-dead grant.
-        logger.error("Refresh succeeded but the token response body was unreadable", {
-          package_id: packageId,
-          error: oauthErrorLogText(error, error instanceof Error ? error.message : String(error)),
-        });
-        await provider
-          .clearTokensAndMarkNeedsReconnect({
-            error: "invalid_token_response",
-            error_description: "Token endpoint returned 200 with an unreadable (unparseable) body",
-          })
-          .catch(() => {});
-        throw error;
-      }
-
-      // F2 — schema-validate the 200 body with the SAME schema the SDK applies
-      // (OAuthTokensSchema: access_token + token_type required; expires_in/scope/
-      // refresh_token optional; unknown fields stripped) BEFORE persisting. We now
-      // own correctness the SDK previously delegated: persisting the raw body would
-      // mutate disk token state on a malformed 200 even though the SDK then rejects
-      // the refresh. If the body is invalid we FAIL CLOSED: the server returned 200
-      // to our refresh POST, so the single-use refresh token was almost certainly
-      // consumed — writing the invalid body (or silently continuing) would leave a
-      // dead/garbage token on disk while the SDK reports AUTHORIZED. Instead mark
-      // reconnect + throw. Use the parsed/stripped value for the persist.
-      const parsed = OAuthTokensSchema.safeParse(rawBody);
-      if (!parsed.success) {
-        logger.error("Refresh returned 200 with an invalid token body — failing closed", {
-          package_id: packageId,
-          // Field-shape issues only; never the token material itself.
-          validation_error: parsed.error.issues.map((i) => ({ path: i.path.join("."), code: i.code })),
-        });
-        await provider
-          .clearTokensAndMarkNeedsReconnect({
-            error: "invalid_token_response",
-            error_description: "Token endpoint returned 200 with a body that failed schema validation",
-          })
-          .catch(() => {});
-        throw new Error(
-          `Refresh token endpoint returned 200 with an invalid token body for package ${packageId}`,
-        );
-      }
-      const rotated = parsed.data;
-
-      let persisted: any;
-      try {
-        persisted = await provider.persistRotatedTokensOrThrow(rotated);
-      } catch (error) {
-        logger.error("Refresh rotated a token but persistence failed — flagging reconnect", {
-          package_id: packageId,
-          error: oauthErrorLogText(error, error instanceof Error ? error.message : String(error)),
-        });
-        // The on-disk token is now dead (the server consumed it) and we could not
-        // store the replacement. Fail closed: mark reconnect and re-throw so the
-        // SDK does NOT report AUTHORIZED on an unpersisted rotation.
-        await provider
-          .clearTokensAndMarkNeedsReconnect({
-            error: "persist_failed",
-            error_description: "Rotated refresh token could not be persisted",
-          })
-          .catch(() => {});
-        throw error;
-      }
-
-      await provider.clearNeedsReconnectMarker();
-      logger.info("Refresh transaction: rotated and persisted under lock", {
+      // Record the attempt before consuming a single-use refresh token.
+      logger.info("Refresh transaction: presenting refresh token to server", {
         package_id: packageId,
         pid: process.pid,
         presented_refresh: true,
-        new_refresh: !!persisted?.refresh_token,
+        source: diskRefreshToken ? "disk" : "sdk-supplied",
       });
-      // N1 — Return a Response built from the MERGED PERSISTED token set (what we
-      // actually wrote to disk under the lock), NOT the raw parsed `rotated` body.
-      //
-      // Why this matters: the SDK's refreshAuthorization() does
-      // `return { refresh_token: <its supplied arg>, ...tokens }`. When the token
-      // endpoint returns a valid 200 that OMITS refresh_token (no rotation this
-      // round), `rotated` has no refresh_token, so the SDK would REATTACH its
-      // original supplied argument — which, on the substitution path, is the STALE
-      // token we deliberately replaced with the fresher disk one. The SDK then
-      // calls saveTokens({access: a-new, refresh: r-old}) and the public merge
-      // DOWNGRADES disk to r-old (the echo guard misses, since the authoritative
-      // identity is a-new/r-fresh). Handing the SDK the persisted refresh token
-      // makes that omit-reattach a no-op by construction AND aligns the echo
-      // identity with the SDK's subsequent saveTokens. Strip our private stamp so
-      // it never leaks to the SDK.
-      return tokenResponseFromBody(stripObtainedAtStamp(persisted));
-    }
 
-    // (4) invalid_grant on the token we presented. Distinguish a lost race
-    // (peer rotated, hasn't persisted yet — FM5 TOCTOU) from a genuinely dead
-    // grant via bounded re-reads with jittered backoff.
-    logger.info("Refresh transaction: invalid_grant on presented token; checking for peer rotation", {
-      package_id: packageId,
-      pid: process.pid,
-      presented_refresh: true,
-      ...oauthErrorLogFields(summary),
-    });
-    for (let attempt = 0; attempt < TOCTOU_MAX_ATTEMPTS; attempt++) {
       assertLockHealthy();
-      let recheck: any;
+      const requestInit = rewriteBodyWithRefreshToken(init, refreshTokenToSend);
+      outcome = { kind: 'uncertain' };
+      const originalSignal = requestInit?.signal ?? (input instanceof Request ? input.signal : undefined);
+      if (originalSignal?.aborted) outcome = { kind: 'not_dispatched' };
+      let response: Response;
       try {
-        recheck = await provider.readDiskTokens();
-      } catch {
-        recheck = undefined;
+        response = await baseFetch(input, { ...requestInit, signal: originalSignal
+          ? AbortSignal.any([originalSignal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000) });
+      } catch (error) {
+        outcome = { kind: connectorRefreshFetchOutcome(error, originalSignal?.aborted && outcome.kind === 'not_dispatched') };
+        throw error;
       }
+      if (response.status >= 400 && response.status < 500) outcome = { kind: 'not_dispatched' };
 
-      // A peer rotated and persisted: disk refresh token changed since we read,
-      // and/or there is now a still-valid access token → synthesize success.
-      const recheckRefresh = typeof recheck?.refresh_token === "string" ? recheck.refresh_token : undefined;
-      const peerRotated =
-        (recheckRefresh && recheckRefresh !== refreshTokenToSend) ||
-        hasUsableAccessToken(recheck, rejectedAccessToken);
+      const { invalidGrant, summary } = await isInvalidGrant(response);
+      if (permit && invalidGrant) { outcome = { kind: 'rejected' }; return response; }
+      if (!invalidGrant) {
+        if (!response.ok) {
+          // Some non-invalid_grant error (e.g. 5xx, network-level). Let the SDK see
+          // it verbatim — no persist, no marker change.
+          return response;
+        }
 
-      if (peerRotated && recheck?.access_token) {
-        logger.info("Refresh lost a race but a peer rotated — recovering from disk", {
-          package_id: packageId,
-          attempt,
-        });
+        // SUCCESS: the server consumed the single-use refresh token and rotated.
+        // MA1 — persist the rotated token set ATOMICALLY UNDER THE HELD LOCK,
+        // BEFORE returning to the SDK. This closes the FM5 gap structurally: the
+        // winner's token is durable on disk before the lock releases, so a peer
+        // entering the critical section next can never read the old (now-consumed)
+        // token and replay it. (The SDK still calls saveTokens() afterwards; the
+        // stale-write guard makes that a no-op.)
+        //
+        // MA2 — persistRotatedTokensOrThrow() FAILS CLOSED: if the write fails
+        // after the server already consumed the token, we surface a hard error
+        // here (and flag reconnect) instead of letting the SDK report AUTHORIZED on
+        // an unpersisted rotation (a silent wedge next restart).
+        assertLockHealthy();
+        let rawBody: any;
+        try {
+          rawBody = await parseTokenResponseBody(response);
+        } catch (error) {
+          // The success response body could not be parsed. Don't claim success —
+          // surface it so the SDK does not treat an unreadable rotation as authed.
+          // Fail CLOSED like the schema-invalid path: the server returned 200 to our
+          // refresh POST, so the single-use refresh token was almost certainly
+          // consumed, and the response is unusable. Clear tokens + write the
+          // reconnect marker before throwing so the host surfaces a clean reconnect
+          // prompt instead of silently re-failing on a now-dead grant.
+          logger.error("Refresh succeeded but the token response body was unreadable", {
+            package_id: packageId,
+            error: oauthErrorLogText(error, error instanceof Error ? error.message : String(error)),
+          });
+          if (!permit) await provider
+            .clearTokensAndMarkNeedsReconnect({
+              error: "invalid_token_response",
+              error_description: "Token endpoint returned 200 with an unreadable (unparseable) body",
+            })
+            .catch(() => {});
+          throw error;
+        }
+
+        // F2 — schema-validate the 200 body with the SAME schema the SDK applies
+        // (OAuthTokensSchema: access_token + token_type required; expires_in/scope/
+        // refresh_token optional; unknown fields stripped) BEFORE persisting. We now
+        // own correctness the SDK previously delegated: persisting the raw body would
+        // mutate disk token state on a malformed 200 even though the SDK then rejects
+        // the refresh. If the body is invalid we FAIL CLOSED: the server returned 200
+        // to our refresh POST, so the single-use refresh token was almost certainly
+        // consumed — writing the invalid body (or silently continuing) would leave a
+        // dead/garbage token on disk while the SDK reports AUTHORIZED. Instead mark
+        // reconnect + throw. Use the parsed/stripped value for the persist.
+        const parsed = OAuthTokensSchema.safeParse(rawBody);
+        if (!parsed.success) {
+          logger.error("Refresh returned 200 with an invalid token body — failing closed", {
+            package_id: packageId,
+            // Field-shape issues only; never the token material itself.
+            validation_error: parsed.error.issues.map((i) => ({ path: i.path.join("."), code: i.code })),
+          });
+          if (!permit) await provider
+            .clearTokensAndMarkNeedsReconnect({
+              error: "invalid_token_response",
+              error_description: "Token endpoint returned 200 with a body that failed schema validation",
+            })
+            .catch(() => {});
+          throw new Error(
+            `Refresh token endpoint returned 200 with an invalid token body for package ${packageId}`,
+          );
+        }
+        const rotated = parsed.data;
+
+        let persisted: any;
+        try {
+          persisted = await provider.persistRotatedTokensOrThrow(rotated);
+        } catch (error) {
+          logger.error("Refresh rotated a token but persistence failed — flagging reconnect", {
+            package_id: packageId,
+            error: oauthErrorLogText(error, error instanceof Error ? error.message : String(error)),
+          });
+          // The on-disk token is now dead (the server consumed it) and we could not
+          // store the replacement. Fail closed: mark reconnect and re-throw so the
+          // SDK does NOT report AUTHORIZED on an unpersisted rotation.
+          if (!permit) await provider
+            .clearTokensAndMarkNeedsReconnect({
+              error: "persist_failed",
+              error_description: "Rotated refresh token could not be persisted",
+            })
+            .catch(() => {});
+          throw error;
+        }
+
+        outcome = { kind: 'success', tokens: { ...renewalTokensFromDisk(persisted), accessToken: persisted.access_token } };
         await provider.clearNeedsReconnectMarker();
-        return synthesizeTokenResponse(recheck);
+        logger.info("Refresh transaction: rotated and persisted under lock", {
+          package_id: packageId,
+          pid: process.pid,
+          presented_refresh: true,
+          new_refresh: !!persisted?.refresh_token,
+        });
+        // N1 — Return a Response built from the MERGED PERSISTED token set (what we
+        // actually wrote to disk under the lock), NOT the raw parsed `rotated` body.
+        //
+        // Why this matters: the SDK's refreshAuthorization() does
+        // `return { refresh_token: <its supplied arg>, ...tokens }`. When the token
+        // endpoint returns a valid 200 that OMITS refresh_token (no rotation this
+        // round), `rotated` has no refresh_token, so the SDK would REATTACH its
+        // original supplied argument — which, on the substitution path, is the STALE
+        // token we deliberately replaced with the fresher disk one. The SDK then
+        // calls saveTokens({access: a-new, refresh: r-old}) and the public merge
+        // DOWNGRADES disk to r-old (the echo guard misses, since the authoritative
+        // identity is a-new/r-fresh). Handing the SDK the persisted refresh token
+        // makes that omit-reattach a no-op by construction AND aligns the echo
+        // identity with the SDK's subsequent saveTokens. Strip our private stamp so
+        // it never leaks to the SDK.
+        return tokenResponseFromBody(stripObtainedAtStamp(persisted));
       }
 
-      if (attempt < TOCTOU_MAX_ATTEMPTS - 1) {
-        await sleep(jitteredDelay(attempt));
-      }
-    }
+      // (4) invalid_grant on the token we presented. Distinguish a lost race
+      // (peer rotated, hasn't persisted yet — FM5 TOCTOU) from a genuinely dead
+      // grant via bounded re-reads with jittered backoff.
+      logger.info("Refresh transaction: invalid_grant on presented token; checking for peer rotation", {
+        package_id: packageId,
+        pid: process.pid,
+        presented_refresh: true,
+        ...oauthErrorLogFields(summary),
+      });
+      for (let attempt = 0; attempt < TOCTOU_MAX_ATTEMPTS; attempt++) {
+        assertLockHealthy();
+        let recheck: any;
+        try {
+          recheck = await provider.readDiskTokens();
+        } catch {
+          recheck = undefined;
+        }
 
-    // (5) Disk unchanged across the backoff window → the grant is genuinely dead.
-    // Clear tokens + write the needsReconnect marker, and let the error response
-    // reach the SDK (which will throw InvalidGrantError).
-    //
-    // `disk_matches_presented` is the residual-death discriminator:
-    //   true  → the token we presented is STILL the one on disk and it is dead:
-    //           a peer consumed the rotation but never persisted the replacement
-    //           (crash/kill in the consume→persist window, FM6).
-    //   false → disk moved to a different token that ALSO failed / we presented a
-    //           stale token disk had already superseded: points at a lock or
-    //           stale-in-memory path rather than a crash window.
-    let finalDisk: any;
-    try {
-      finalDisk = await provider.readDiskTokens();
-    } catch {
-      finalDisk = undefined;
+        // A peer rotated and persisted: disk refresh token changed since we read,
+        // and/or there is now a still-valid access token → synthesize success.
+        const recheckRefresh = typeof recheck?.refresh_token === "string" ? recheck.refresh_token : undefined;
+        const peerRotated =
+          (recheckRefresh && recheckRefresh !== refreshTokenToSend) ||
+          hasUsableAccessToken(recheck, rejectedAccessToken);
+
+        if (peerRotated && recheck?.access_token) {
+          logger.info("Refresh lost a race but a peer rotated — recovering from disk", {
+            package_id: packageId,
+            attempt,
+          });
+          await provider.clearNeedsReconnectMarker();
+          return synthesizeTokenResponse(recheck);
+        }
+
+        if (attempt < TOCTOU_MAX_ATTEMPTS - 1) {
+          await sleep(jitteredDelay(attempt));
+        }
+      }
+
+      // (5) Disk unchanged across the backoff window → the grant is genuinely dead.
+      // Clear tokens + write the needsReconnect marker, and let the error response
+      // reach the SDK (which will throw InvalidGrantError).
+      //
+      // `disk_matches_presented` is the residual-death discriminator:
+      //   true  → the token we presented is STILL the one on disk and it is dead:
+      //           a peer consumed the rotation but never persisted the replacement
+      //           (crash/kill in the consume→persist window, FM6).
+      //   false → disk moved to a different token that ALSO failed / we presented a
+      //           stale token disk had already superseded: points at a lock or
+      //           stale-in-memory path rather than a crash window.
+      let finalDisk: any;
+      try {
+        finalDisk = await provider.readDiskTokens();
+      } catch {
+        finalDisk = undefined;
+      }
+      logger.error("Refresh grant is genuinely dead after bounded re-read", {
+        package_id: packageId,
+        pid: process.pid,
+        presented_refresh: true,
+        disk_refresh: !!finalDisk?.refresh_token,
+        disk_matches_presented: refreshTokenToSend === finalDisk?.refresh_token,
+        ...oauthErrorLogFields(summary),
+      });
+      countRefreshRefusal(packageId);
+      await provider.clearTokensAndMarkNeedsReconnect(summary);
+      return response;
+    };
+    let response: Response;
+    try { response = await execute(); }
+    catch (error) {
+      if (permit) { operation!.publication = { permit, outcome }; await publish(); throw new TemporarilyUnavailableError(REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE); }
+      throw error;
     }
-    logger.error("Refresh grant is genuinely dead after bounded re-read", {
-      package_id: packageId,
-      pid: process.pid,
-      presented_refresh: true,
-      disk_refresh: !!finalDisk?.refresh_token,
-      disk_matches_presented: refreshTokenToSend === finalDisk?.refresh_token,
-      ...oauthErrorLogFields(summary),
-    });
-    countRefreshRefusal(packageId);
-    await provider.clearTokensAndMarkNeedsReconnect(summary);
+    if (permit) {
+      operation!.publication = { permit, outcome };
+      const result = await publish();
+      if (result === 'needs_re_sign_in') {
+        await provider.clearTokensAndMarkNeedsReconnect({ error: 'invalid_grant' });
+        return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 });
+      }
+      if (!response.ok) throw new TemporarilyUnavailableError(REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE);
+    }
     return response;
   });
 }

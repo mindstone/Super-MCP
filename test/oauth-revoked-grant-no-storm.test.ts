@@ -209,6 +209,8 @@ describe("FOX-5952: a refused in-date token cannot hide a revoked grant", () => 
     const id = "revoked-record-headers";
     server = await startRevokedGrantServer();
     const provider = await seedProvider(id);
+    // These call refreshAuthorization directly, so record the discovery auth() would have done.
+    provider.saveDiscoveryState({ authorizationServerUrl: server.baseUrl, authorizationServerMetadata: server.metadata });
     const client = new HttpMcpClient(id, config(id, server.baseUrl), { oauthProvider: provider });
     try {
       const wrappedFetch = await wrappedFetchFor(client);
@@ -234,6 +236,8 @@ describe("FOX-5952: a refused in-date token cannot hide a revoked grant", () => 
     const id = "revoked-peer-reuse";
     server = await startRevokedGrantServer();
     const provider = await seedProvider(id);
+    // These call refreshAuthorization directly, so record the discovery auth() would have done.
+    provider.saveDiscoveryState({ authorizationServerUrl: server.baseUrl, authorizationServerMetadata: server.metadata });
     const client = new HttpMcpClient(id, config(id, server.baseUrl), { oauthProvider: provider });
     try {
       const wrappedFetch = await wrappedFetchFor(client);

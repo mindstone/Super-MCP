@@ -252,6 +252,8 @@ async function runSdkRefreshCycle(
   metadata: AuthorizationServerMetadata,
 ): Promise<RefreshOutcome> {
   const clientInformation = { client_id: "public-client" } as never;
+  // As the SDK's auth() does before refreshing: discovery names the token endpoint.
+  provider.saveDiscoveryState({ authorizationServerUrl: metadata.issuer, authorizationServerMetadata: metadata });
 
   const attempt = async (): Promise<RefreshOutcome> => {
     const tokens = await provider.tokens();
@@ -339,6 +341,7 @@ describe("OAuth refresh over a real local authorization server", () => {
     const packageId = "fictional-network-failure";
     const provider = new SimpleOAuthProvider(packageId, 5173);
     await provider.initialize();
+    provider.saveDiscoveryState({ authorizationServerUrl: "https://oauth.example.test" });
     await provider.saveTokens({ access_token: "fictional-old-access", refresh_token: "fictional-old-refresh", token_type: "Bearer", expires_in: 0 });
     const canary = "fictional-acme-credential-canary";
     const error = Object.assign(new TypeError(canary, {

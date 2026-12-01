@@ -272,6 +272,8 @@ describe('HttpMcpClient cross-realm Response handling', () => {
   it('captures only error and error_description from non-OK OAuth JSON responses without consuming the SDK response body', async () => {
     const provider = new SimpleOAuthProvider('test-oauth-error-capture', 5201);
     await provider.initialize();
+    // As the SDK's auth() does before any token request: discovery names the token endpoint.
+    provider.saveDiscoveryState({ authorizationServerUrl: 'https://oauth.example' });
 
     const config = oauthHttpPackage('test-oauth-error-capture');
     const client = new HttpMcpClient('test-oauth-error-capture', config, {
@@ -346,6 +348,8 @@ describe('HttpMcpClient cross-realm Response handling', () => {
   it('surfaces the captured token-endpoint error through the shared provider on refresh-only token invalidation (end-to-end wiring)', async () => {
     const provider = new SimpleOAuthProvider('test-oauth-error-wiring', 5203);
     await provider.initialize();
+    // As the SDK's auth() does before any token request: discovery names the token endpoint.
+    provider.saveDiscoveryState({ authorizationServerUrl: 'https://oauth.example' });
     // Seed on-disk tokens so the (post-fix) disk-compare refresh-only invalidation
     // takes the "preserve" path — which is the one that surfaces the captured
     // OAuth error fields (an absent token file is treated as already-cleared).

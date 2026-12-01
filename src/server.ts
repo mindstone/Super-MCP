@@ -1,3 +1,4 @@
+import { initializeConnectorRenewalClient } from './auth/connectorRenewalClient.js';
 import { captureToolDispatch } from './fileReadProtocol.js';
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -584,6 +585,7 @@ export async function startServer(options: {
   const paths = configPaths || (configPath ? [configPath] : ["super-mcp-config.json"]);
 
   logger.setLevel(logLevel as any);
+  initializeConnectorRenewalClient();
   
   logger.info("Starting Super MCP Router", {
     config_paths: paths,

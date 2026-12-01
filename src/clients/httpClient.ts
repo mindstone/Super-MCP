@@ -15,11 +15,10 @@ import { SimpleOAuthProvider, RefreshOnlyOAuthProvider } from "../auth/providers
 import { OAUTH_REDIRECT_URI_REJECTED_CODE } from "../auth/authorizeProbe.js";
 import { isAuthLikeError } from "../auth/authLikeVocabulary.js";
 import type { OAuthErrorSummary, StaticOAuthCredentials } from "../auth/providers/simple.js";
-import { runRefreshTransaction } from "../auth/refreshTransaction.js";
+import { runRefreshTransaction, REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE } from "../auth/refreshTransaction.js";
 import { oauthErrorLogText } from "../auth/oauthErrorLogging.js";
 
 const logger = getLogger();
-const REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE = "This connector's service didn't respond just now. It'll retry automatically.";
 
 export type OAuthDiscoveryKind =
   | "protected-resource"
@@ -218,28 +217,7 @@ function createResponseNormalizingFetch(
   // authorization server's token endpoint. Scope error capture to that endpoint so a
   // normal non-OK MCP/JSON-RPC API response that happens to carry a string `error`
   // field cannot be mis-attributed as an OAuth error in a later invalidation log.
-  const isOAuthTokenEndpoint = (input: RequestInfo | URL): boolean => {
-    try {
-      const raw =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : (input as Request)?.url ?? "";
-      if (!raw) {
-        return false;
-      }
-      let pathname = raw;
-      try {
-        pathname = new URL(raw).pathname;
-      } catch {
-        // raw is not an absolute URL; fall back to matching the whole string
-      }
-      return /token/i.test(pathname);
-    } catch {
-      return false;
-    }
-  };
+  const isOAuthTokenEndpoint = (input: RequestInfo | URL): boolean => refreshProvider?.isTokenEndpoint(input) ?? false;
 
   const captureOAuthErrorIfPresent = async (response: Response): Promise<void> => {
     if (response.ok) {
@@ -292,6 +270,8 @@ function createResponseNormalizingFetch(
     // invalid_grant. The transaction internally calls baseFetch, so the result
     // still flows through the normalization + error-capture below.
     const isRefresh = refreshProvider && isOAuthTokenEndpoint(input) && isRefreshGrantBody(init);
+    const isSignIn = refreshProvider && isOAuthTokenEndpoint(input) && init?.body
+      && new URLSearchParams(init.body as string).get('grant_type') === 'authorization_code';
     let response: unknown;
     try {
       response = isRefresh
@@ -356,6 +336,7 @@ function createResponseNormalizingFetch(
       normalizedResponse = response as Response;
     }
 
+    if (isSignIn && normalizedResponse.ok) refreshProvider.markSignInExchange();
     if (normalizedResponse.status === 401) {
       const authorization = new Headers(init?.headers).get("authorization");
       const bearer = authorization?.match(/^Bearer\s+(.+)$/i);

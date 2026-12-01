@@ -1,3 +1,4 @@
+import { getConnectorRenewalClient, renewalTokensFromDisk } from "../connectorRenewalClient.js";
 import type { OAuthClientProvider, OAuthDiscoveryState } from "@modelcontextprotocol/sdk/client/auth.js";
 import { getLogger } from "../../logging.js";
 import { getOAuthClientIdentity } from "../../clientIdentity.js";
@@ -315,7 +316,15 @@ export class SimpleOAuthProvider implements OAuthClientProvider {
     };
   }
 
+  private tokenEndpoint?: string;
+  private signInExchange = false;
+  markSignInExchange(): void { this.signInExchange = true; }
+  isTokenEndpoint(input: RequestInfo | URL): boolean {
+    const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    return this.tokenEndpoint !== undefined && raw === this.tokenEndpoint;
+  }
   saveDiscoveryState(state: OAuthDiscoveryState): void {
+    this.tokenEndpoint = new URL(state.authorizationServerMetadata?.token_endpoint ?? '/token', state.authorizationServerUrl).href;
     // Derived only from the latest discovery; do not retain an old preference.
     this.supportsPublicClientRegistration =
       state.authorizationServerMetadata?.token_endpoint_auth_methods_supported?.includes("none") ?? false;
@@ -730,7 +739,11 @@ export class SimpleOAuthProvider implements OAuthClientProvider {
     // crashing on a transient write error. The fail-CLOSED guarantee for a real
     // rotation lives in persistRotatedTokensOrThrow(), called under the lock.
     try {
-      await this.mergeAndPersistTokens(tokens, false);
+      const persisted = await this.mergeAndPersistTokens(tokens, false);
+      if (this.signInExchange && persisted?.access_token === tokens.access_token) {
+        this.signInExchange = false;
+        await getConnectorRenewalClient()?.signedIn({ provider: 'super-mcp', relativePath: path.basename(this.getTokenFilePath()) }, renewalTokensFromDisk(persisted));
+      }
     } catch (error) {
       logger.error("Failed to persist OAuth tokens", {
         package_id: this.packageId,
