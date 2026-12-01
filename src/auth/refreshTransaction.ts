@@ -2,6 +2,7 @@ import { connectorRefreshFetchOutcome } from './refreshOutcome.js';
 import { TemporarilyUnavailableError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { getConnectorRenewalClient, renewalTokensFromDisk, type RenewalPermit, type RenewalOutcome } from "./connectorRenewalClient.js";
 import { countRefreshRefusal } from "./refreshRefusals.js";
 import * as fs from "fs/promises";
@@ -155,8 +156,8 @@ function rewriteBodyWithRefreshToken(init: RequestInit | undefined, refreshToken
 }
 
 /**
- * Distinguish a genuinely-corrupt token file from the empty placeholder the lock
- * creates before any token has ever been written (F3). An empty / whitespace-only
+ * Distinguish a genuinely-corrupt token file from an empty or truncated file
+ * left before any tokens were saved (F3). An empty / whitespace-only
  * file is NOT corruption — it just means "no tokens yet". Returns true (treat as
  * "no tokens") when the file is missing or whitespace-only; false when it has real
  * (non-empty) content that failed to parse for some other reason.
@@ -227,8 +228,7 @@ export async function runRefreshTransaction(
     //
     // We distinguish:
     //   - ENOENT (readDiskTokens returns undefined) → no tokens; benign first run.
-    //   - empty / whitespace-only placeholder file (the lock's placeholder, or a
-    //     truncated write) → JSON.parse throws but this is NOT genuine corruption:
+    //   - empty / whitespace-only file (e.g. a truncated write) → JSON.parse throws but this is NOT genuine corruption:
     //     treat as "no tokens" (debug log only).
     //   - any other read/parse failure → genuinely unreadable: structured WARN,
     //     but STILL proceed under the lock (do not early-return).
@@ -261,24 +261,8 @@ export async function runRefreshTransaction(
       disk_access_remaining_ms: disk?.access_token ? remainingLifetimeMs(disk) : undefined,
     });
 
-    // (2) Short-circuit: disk already has a still-valid access token (a peer
-    // refreshed). Avoid a network POST AND avoid burning a single-use refresh
-    // token. The SDK parses the synthesized response and re-persists idempotently.
-    if (hasUsableAccessToken(disk, rejectedAccessToken)) {
-      logger.info("Refresh short-circuited: on-disk access token still valid", {
-        package_id: packageId,
-        remaining_ms: remainingLifetimeMs(disk),
-      });
-      await provider.clearNeedsReconnectMarker();
-      return synthesizeTokenResponse(disk);
-    }
-    if (hasUsableAccessToken(disk)) {
-      logger.info("Refresh required: on-disk access token was refused by the server", {
-        package_id: packageId,
-      });
-    }
-
     const client = getConnectorRenewalClient();
+    const installBase = disk;
     const identity = { provider: 'super-mcp' as const, relativePath: path.basename(tokenFilePath) };
     let operation = renewalOperations.get(tokenFilePath);
     if (!operation) { operation = { opId: randomUUID() }; renewalOperations.set(tokenFilePath, operation); }
@@ -290,15 +274,37 @@ export async function runRefreshTransaction(
     };
     let permit: RenewalPermit | undefined;
     let outcome: RenewalOutcome = { kind: 'not_dispatched' };
-    if (client) {
-      if (operation.publication) {
-        const result = await publish();
-        if (result === 'needs_re_sign_in') {
-          await provider.clearTokensAndMarkNeedsReconnect({ error: 'invalid_grant' });
-        }
-        if (result !== 'published') throw new TemporarilyUnavailableError(REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE);
-        operation = { opId: randomUUID() }; renewalOperations.set(tokenFilePath, operation);
+    if (client && operation.publication) {
+      const result = await publish();
+      if (result === 'needs_re_sign_in') {
+        await provider.clearTokensAndMarkNeedsReconnect({ error: 'invalid_grant' });
       }
+      if (result !== 'published') {
+        if (result === 'wait' && hasUsableAccessToken(disk, rejectedAccessToken)) return synthesizeTokenResponse(disk);
+        throw new TemporarilyUnavailableError(REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE);
+      }
+      operation = { opId: randomUUID() }; renewalOperations.set(tokenFilePath, operation);
+    }
+
+    // (2) Short-circuit: disk already has a still-valid access token (a peer
+    // refreshed). Avoid a network POST AND avoid burning a single-use refresh
+    // token. The SDK parses the synthesized response and re-persists idempotently.
+    if (hasUsableAccessToken(disk, rejectedAccessToken)) {
+      logger.info("Refresh short-circuited: on-disk access token still valid", {
+        package_id: packageId,
+        remaining_ms: remainingLifetimeMs(disk),
+      });
+      renewalOperations.delete(tokenFilePath);
+      await provider.clearNeedsReconnectMarker();
+      return synthesizeTokenResponse(disk);
+    }
+    if (hasUsableAccessToken(disk)) {
+      logger.info("Refresh required: on-disk access token was refused by the server", {
+        package_id: packageId,
+      });
+    }
+
+    if (client) {
       const admission = await client.beforeRefresh({ identity, opId: operation.opId,
         tokens: { ...renewalTokensFromDisk(disk), refreshToken: disk?.refresh_token ?? supplied.refreshToken } }, rejectedAccessToken);
       if (admission.kind === 'wait') {
@@ -313,6 +319,9 @@ export async function runRefreshTransaction(
       }
       if (admission.kind === 'current') {
         renewalOperations.delete(tokenFilePath);
+        await fs.access(tokenFilePath).catch((error: NodeJS.ErrnoException) => {
+          throw error.code === 'ENOENT' ? new TemporarilyUnavailableError(REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE) : error;
+        });
         const persisted = await provider.persistRotatedTokensOrThrow({ access_token: admission.tokens.accessToken,
           refresh_token: admission.tokens.refreshToken, token_type: disk?.token_type ?? 'Bearer',
           ...(admission.tokens.expiresAt == null ? {} : { expires_in: Math.max(0, (admission.tokens.expiresAt - Date.now()) / 1000) }) });
@@ -435,6 +444,17 @@ export async function runRefreshTransaction(
         }
         const rotated = parsed.data;
 
+        // A mirror write or retirement may have landed during the provider request.
+        // Publish every spent result, but only install over the copy we started from.
+        // Retain success even if a subsequent local read/write fails.
+        outcome = { kind: 'success', tokens: { ...renewalTokensFromDisk({ ...rotated,
+          refresh_token: rotated.refresh_token || disk?.refresh_token, [OBTAINED_AT_FIELD]: Date.now() }), accessToken: rotated.access_token } };
+        if (permit) {
+          const latest = await provider.readDiskTokens();
+          if (!latest || !isDeepStrictEqual(latest, installBase)) {
+            throw new TemporarilyUnavailableError(REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE);
+          }
+        }
         let persisted: any;
         try {
           persisted = await provider.persistRotatedTokensOrThrow(rotated);
@@ -443,9 +463,6 @@ export async function runRefreshTransaction(
             package_id: packageId,
             error: oauthErrorLogText(error, error instanceof Error ? error.message : String(error)),
           });
-          // The on-disk token is now dead (the server consumed it) and we could not
-          // store the replacement. Fail closed: mark reconnect and re-throw so the
-          // SDK does NOT report AUTHORIZED on an unpersisted rotation.
           if (!permit) await provider
             .clearTokensAndMarkNeedsReconnect({
               error: "persist_failed",
@@ -552,7 +569,11 @@ export async function runRefreshTransaction(
     let response: Response;
     try { response = await execute(); }
     catch (error) {
-      if (permit) { operation!.publication = { permit, outcome }; await publish(); throw new TemporarilyUnavailableError(REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE); }
+      if (permit) {
+        operation!.publication = { permit, outcome };
+        if (await publish() === 'needs_re_sign_in') await provider.clearTokensAndMarkNeedsReconnect({ error: 'invalid_grant' });
+        throw new TemporarilyUnavailableError(REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE);
+      }
       throw error;
     }
     if (permit) {

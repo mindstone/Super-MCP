@@ -26,6 +26,79 @@ beforeEach(async () => {
 });
 afterEach(async () => { vi.unstubAllEnvs(); await fs.rm(root, { recursive: true, force: true }); });
 describe('refresh coordinator transaction', () => {
+  it.each(['unchanged', 'removed', 'changed', 'no initial tokens'] as const)('publishes a spent success when disk is %s and retries publication without spending twice', async state => {
+    client.beforeRefresh.mockImplementation(async ({ tokens, opId }) => ({ kind: 'permit', tokens, permit: { grantId: 'example', epoch: 'e', revision: 0, opId } }));
+    if (state === 'no initial tokens') vi.spyOn(provider, 'readDiskTokens').mockResolvedValueOnce(undefined);
+    client.publishRefresh.mockResolvedValue('published');
+    const mirror = { access_token: 'mirror-head', refresh_token: 'mirror-seed', token_type: 'Bearer' };
+    providerFetch.mockImplementation(async () => {
+      if (state === 'removed') await fs.unlink(provider.getTokenFilePath());
+      if (state === 'changed') await fs.writeFile(provider.getTokenFilePath(), JSON.stringify(mirror));
+      return new Response('{"access_token":"new","refresh_token":"next","token_type":"Bearer","expires_in":3600}');
+    });
+    client.publishRefresh.mockImplementationOnce(async (_identity, _permit, outcome) => {
+      expect(outcome).toMatchObject({ kind: 'success', tokens: { accessToken: 'new', refreshToken: 'next', expiresAt: expect.any(Number) } });
+      if (state === 'removed') expect(await provider.readDiskTokens()).toBeUndefined();
+      else expect(await provider.readDiskTokens()).toMatchObject(state === 'unchanged' ? { access_token: 'new' } : state === 'changed' ? mirror : { access_token: 'old' });
+      return 'wait';
+    });
+    if (state === 'unchanged') expect((await refresh()).status).toBe(200);
+    else await expect(refresh()).rejects.toBeInstanceOf(TemporarilyUnavailableError);
+    expect(client.publishRefresh).toHaveBeenCalledOnce();
+    // The active authority's mirror heals a missing or superseded local copy.
+    if (state !== 'unchanged') await fs.writeFile(provider.getTokenFilePath(), JSON.stringify({
+      access_token: 'new', refresh_token: 'next', token_type: 'Bearer', expires_in: 3600, __superMcpObtainedAtMs: Date.now(),
+    }));
+    expect((await refresh()).status).toBe(200);
+    expect(client.publishRefresh).toHaveBeenCalledTimes(2);
+    expect(client.publishRefresh.mock.calls[1]).toEqual(client.publishRefresh.mock.calls[0]);
+    expect(providerFetch).toHaveBeenCalledOnce();
+  });
+  it('serves a usable disk token while a retained publication still waits, and publishes it later', async () => {
+    client.beforeRefresh.mockImplementation(async ({ tokens, opId }) => ({ kind: 'permit', tokens, permit: { grantId: 'example', epoch: 'e', revision: 0, opId } }));
+    client.publishRefresh.mockResolvedValueOnce('wait').mockResolvedValueOnce('wait').mockResolvedValueOnce('published');
+    expect((await refresh()).status).toBe(200);
+    expect((await refresh()).status).toBe(200);
+    expect(client.publishRefresh).toHaveBeenCalledTimes(2);
+    expect((await refresh()).status).toBe(200);
+    expect(client.publishRefresh).toHaveBeenCalledTimes(3);
+    expect(providerFetch).toHaveBeenCalledOnce();
+  });
+  it('marks reconnect when a spent result the disk refused is answered needs_re_sign_in', async () => {
+    client.beforeRefresh.mockImplementation(async ({ tokens, opId }) => ({ kind: 'permit', tokens, permit: { grantId: 'example', epoch: 'e', revision: 0, opId } }));
+    client.publishRefresh.mockResolvedValue('needs_re_sign_in');
+    const reconnect = vi.spyOn(provider, 'clearTokensAndMarkNeedsReconnect');
+    providerFetch.mockImplementation(async () => {
+      await fs.writeFile(provider.getTokenFilePath(), JSON.stringify({ access_token: 'mirror-head', refresh_token: 'mirror-seed', token_type: 'Bearer' }));
+      return new Response('{"access_token":"new","refresh_token":"next","token_type":"Bearer","expires_in":3600}');
+    });
+    await expect(refresh()).rejects.toBeInstanceOf(TemporarilyUnavailableError);
+    expect(reconnect).toHaveBeenCalledWith({ error: 'invalid_grant' });
+  });
+  it.each(['before lock', 'during admission'] as const)('does not recreate a missing file from current (%s)', async when => {
+    if (when === 'before lock') await fs.unlink(provider.getTokenFilePath());
+    client.beforeRefresh.mockImplementation(async () => {
+      if (when === 'during admission') await fs.unlink(provider.getTokenFilePath());
+      return { kind: 'current', tokens: { accessToken: 'late' } };
+    });
+    await expect(refresh()).rejects.toBeInstanceOf(TemporarilyUnavailableError);
+    await expect(fs.stat(provider.getTokenFilePath())).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(providerFetch).not.toHaveBeenCalled();
+  });
+  it('installs the current head over an existing corrupt file without spending a token', async () => {
+    await fs.writeFile(provider.getTokenFilePath(), '{broken');
+    client.beforeRefresh.mockResolvedValue({ kind: 'current', tokens: { accessToken: 'head', refreshToken: 'head-seed' } });
+    expect((await refresh()).status).toBe(200);
+    expect(await provider.readDiskTokens()).toMatchObject({ access_token: 'head', refresh_token: 'head-seed' });
+    expect(providerFetch).not.toHaveBeenCalled();
+  });
+  it('does not recreate a removed file from the delayed SDK echo', async () => {
+    client.beforeRefresh.mockImplementation(async ({ tokens, opId }) => ({ kind: 'permit', tokens, permit: { grantId: 'example', epoch: 'e', revision: 0, opId } }));
+    const response = await refresh();
+    await fs.unlink(provider.getTokenFilePath());
+    await provider.saveTokens(await response.json());
+    await expect(fs.stat(provider.getTokenFilePath())).rejects.toMatchObject({ code: 'ENOENT' });
+  });
   it.each(['wait', 'needs_re_sign_in'])('denies %s without provider requests', async kind => {
     client.beforeRefresh.mockResolvedValue({ kind });
     if (kind === 'wait') await expect(refresh()).rejects.toBeInstanceOf(TemporarilyUnavailableError); else expect((await refresh()).status).toBe(400);

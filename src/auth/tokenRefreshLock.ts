@@ -231,10 +231,9 @@ export async function drainInFlightTokenRefreshes(
  * conservative stale window, heartbeat update, bounded jittered retries,
  * realpath:false, and a hard-fail if the lock is compromised.
  *
- * NOTE: the lock target file (the token file) must exist for proper-lockfile to
- * place its sibling `.lock` directory; we ensure an empty placeholder exists so
- * the very first refresh (before any token has ever been written) can still
- * lock. The lock is on the PATH, independent of the file's contents.
+ * With realpath:false, proper-lockfile locks the sibling `.lock` directory even
+ * when the token file is absent. Never create a token-file placeholder: absence
+ * fences a late install after disconnect.
  */
 export interface TokenRefreshLockOptions {
   /** Override the stale window (ms). Defaults to resolveStaleMs(). */
@@ -260,25 +259,15 @@ export async function withTokenRefreshLock<T>(
     throw new TokenRefreshShutdownError(packageId);
   }
   return withInProcessMutex(packageId, async () => {
-    // Ensure the lock target exists (proper-lockfile locks an existing path).
+    // Only the parent must exist; acquiring a lock must not recreate credentials.
     try {
-      await fsp.access(tokenFilePath);
-    } catch {
-      // Create an empty placeholder so we can lock the path. saveTokens() later
-      // atomically renames over it; the lock is on the path, not the inode. A
-      // failure here (missing parent dir, EACCES, disk full) is infrastructural,
-      // NOT contention — surface it as a hard lock error rather than swallowing
-      // it and then mis-reporting the subsequent lock failure as "busy".
-      try {
-        await fsp.mkdir(dirname(tokenFilePath), { recursive: true, mode: 0o700 });
-        await fsp.writeFile(tokenFilePath, "", { flag: "a", mode: 0o600 });
-      } catch (error) {
-        logger.error("Could not create token-lock target file", {
-          package_id: packageId,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        throw new TokenRefreshLockError(packageId, error);
-      }
+      await fsp.mkdir(dirname(tokenFilePath), { recursive: true, mode: 0o700 });
+    } catch (error) {
+      logger.error("Could not create token-lock directory", {
+        package_id: packageId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      throw new TokenRefreshLockError(packageId, error);
     }
 
     const tracker: { error?: Error } = {};

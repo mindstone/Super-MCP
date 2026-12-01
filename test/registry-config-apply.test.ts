@@ -30,6 +30,7 @@ vi.mock('../src/clients/stdioClient.js', () => ({
 }));
 
 import { PackageRegistry } from '../src/registry.js';
+import { PackageHomeClient } from '../src/clients/packageHomeClient.js';
 
 function initialServers() {
   return {
@@ -123,6 +124,21 @@ describe('PackageRegistry.applyConfigFromFiles', () => {
     }
     await expect(reply).resolves.toEqual({ content: [{ type: 'text', text: 'finished' }] });
     await reconnect.catch(() => undefined);
+  });
+
+  it('restarts a homed package locally when its home is removed', async () => {
+    vi.spyOn(PackageHomeClient.prototype, 'connect').mockResolvedValue();
+    await write(initialServers(), { packageHomes: { Alpha: { url: 'https://cloud.example.test/api/mcp/home/Alpha' } } });
+    await registry.applyConfigFromFiles([configPath]);
+    const home = await registry.getClient('Alpha');
+    expect(home).toBeInstanceOf(PackageHomeClient);
+    const close = vi.spyOn(home, 'close');
+    await write(initialServers());
+    await registry.applyConfigFromFiles([configPath]);
+    const local = await registry.getClient('Alpha');
+    expect(local).not.toBeInstanceOf(PackageHomeClient);
+    expect(close).toHaveBeenCalled();
+    expect(constructed.at(-1)?.id).toBe('Alpha');
   });
 
   it('reports a removal without removing the package', async () => {

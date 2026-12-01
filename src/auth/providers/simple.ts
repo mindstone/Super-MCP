@@ -483,6 +483,9 @@ export class SimpleOAuthProvider implements OAuthClientProvider {
       onDisk = this.savedTokens;
     }
 
+    // A delayed SDK echo must not resurrect a grant removed after its transaction completed.
+    if (!authoritative && !onDisk && this.authoritativeTokenEchoes.some(echo =>
+      echo.access_token === tokens?.access_token && echo.refresh_token === tokens?.refresh_token)) return undefined;
     const mergeBase = onDisk ?? this.savedTokens ?? {};
     const mergedTokens: any = {
       ...mergeBase,
