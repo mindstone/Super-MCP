@@ -9,12 +9,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { getWorkspacePath } from "../forwardedFiles.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import PQueue from "p-queue";
 import { getToolTimeout, McpClient, PackageConfig, ReadResourceResult } from "../types.js";
 import { getLogger } from "../logging.js";
 import { getMcpClientInfo } from "../clientIdentity.js";
 import { commandBasename, connectorCommandLabel } from "../connectorLabels.js";
+import {
+  ARGUMENTS_IN_COMMAND_MESSAGE,
+  hasArgumentsInCommand,
+  isLineBreakRefusal,
+  LINE_BREAK_MESSAGE,
+} from "./windowsCommand.js";
 
 const logger = getLogger();
 
@@ -743,9 +749,14 @@ export class StdioMcpClient implements McpClient {
         workspacePath,
         rebelRootsTrimmed,
       );
+      const command = this.config.command || "echo";
+      const spawnEnv = { ...getDefaultEnvironment(), ...mergedEnv };
+      if (hasArgumentsInCommand(command, this.config.args, spawnEnv, this.config.cwd)) {
+        throw new Error(ARGUMENTS_IN_COMMAND_MESSAGE);
+      }
       this.fileInputBases = effectiveInputBases({ ...this.config, env: mergedEnv });
       this.transport = new StdioClientTransport({
-        command: this.config.command || "echo",
+        command,
         args: spawnArgs,
         env: mergedEnv,
         cwd: this.config.cwd,
@@ -816,7 +827,9 @@ export class StdioMcpClient implements McpClient {
       let diagnosticMessage = `Failed to connect to MCP server '${this.packageId}'.\n`;
       
       // Check common issues
-      if (errorMessage.includes("ENOENT") || errorMessage.includes("not found")) {
+      if (isLineBreakRefusal(errorMessage)) {
+        diagnosticMessage += `\n❌ ${LINE_BREAK_MESSAGE}`;
+      } else if (errorMessage.includes("ENOENT") || errorMessage.includes("not found")) {
         diagnosticMessage += `\n❌ Command not found: '${commandLabel}'`;
         diagnosticMessage += `\nPossible fixes:`;
         diagnosticMessage += `\n  1. Install or repair the configured MCP server`;
