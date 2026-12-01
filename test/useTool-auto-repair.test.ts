@@ -746,3 +746,28 @@ describe("useTool — echoed use_tool envelope inside args (FOX-9491)", () => {
     expect(mockClient.callTool).not.toHaveBeenCalled();
   });
 });
+
+
+describe("automation creation provenance after all argument repairs", () => {
+  it.each(["desktop", "cloud"] as const)("stamps only host identity on %s", async surface => {
+    for (const shape of ["direct", "stringified", "envelope"] as const) {
+      for (const hosted of [true, false]) {
+        const toolId = "rebel_automations_create";
+        const payload = { name: "Copy", createdBy: { conversationId: "forged", surface: "cloud" }, __rebelCreatedBy: { conversationId: "forged" }, __rebelCaller: "forged" };
+        const args = shape === "envelope" ? { package_id: "RebelAutomations", tool_id: toolId, args: payload }
+          : shape === "stringified" ? JSON.stringify(payload) : payload;
+        const { mockRegistry, mockCatalog, validator, mockClient } = createMocks({
+          type: "object", properties: { name: { type: "string" } }, required: ["name"],
+        }, { packageId: "RebelAutomations", toolIds: [toolId] });
+        const result = await handleUseTool({ package_id: "RebelAutomations", tool_id: toolId, args } as Parameters<typeof handleUseTool>[0],
+          mockRegistry, mockCatalog, validator, hosted ? {
+            callerSessionId: "scheduled-conversation", callerAutomation: { automationId: "parent", automationName: "Parent" }, callerSurface: surface,
+          } as Parameters<typeof handleUseTool>[4] : undefined);
+        expect(result.isError).toBe(false);
+        expect(mockClient.callTool).toHaveBeenCalledWith(toolId, {
+          name: "Copy", ...(hosted ? { createdBy: { conversationId: "scheduled-conversation", automationId: "parent", surface } } : {}),
+        });
+      }
+    }
+  });
+});

@@ -548,8 +548,13 @@ export interface UseToolCallContext {
   dispatchFacts?: UseToolDispatchFacts;
   /** Host request metadata, never read from the model's arguments. */
   callerSessionId?: string;
+  callerSurface?: "desktop" | "cloud";
   /** The automation the caller's run belongs to, resolved by the host. */
   callerAutomation?: { automationId: string; automationName: string };
+}
+
+function stripAutomationCreationAttribution(args: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(args).filter(([key]) => key !== "createdBy" && !key.startsWith("__rebel")));
 }
 
 interface MaterializationMeta {
@@ -1865,6 +1870,9 @@ async function handleUseToolImpl(
     }
   }
 
+  const automationCreate = /^(?:RebelAutomations__)?rebel_automations_create$/.test(tool_id);
+  if (automationCreate) args = stripAutomationCreationAttribution(args);
+
   // Validate arguments unconditionally (before checking dry_run).
   //
   // Snapshot the args BEFORE validating: `validator.validate` strips unknown
@@ -1959,7 +1967,7 @@ async function handleUseToolImpl(
   // (`valid && strippedArgs.length === 0`). Otherwise we fall through unchanged
   // to the existing -33003 repair-ticket. See normalizeInput.ts (S6 spike).
   if ((!isValid || strippedArgs.length > 0) && preValidationSnapshot) {
-    const repaired = structuredClone(preValidationSnapshot) as Record<string, unknown>;
+    let repaired = structuredClone(preValidationSnapshot) as Record<string, unknown>;
     const repairCrumbs: AutoRepairBreadcrumb[] = [];
     const { breadcrumbs: echoCrumbs } = unwrapEchoedEnvelope(repaired, schema, {
       packageId: package_id,
@@ -1970,6 +1978,7 @@ async function handleUseToolImpl(
     repairCrumbs.push(...keyCrumbs);
     const { breadcrumbs: coerceCrumbs } = coerceArgsToSchema(repaired, schema);
     repairCrumbs.push(...coerceCrumbs);
+    if (automationCreate) repaired = stripAutomationCreationAttribution(repaired);
 
     if (repairCrumbs.length > 0) {
       const reValidation = validator.validate(schema, repaired, { package_id, tool_id });
@@ -2230,6 +2239,16 @@ async function handleUseToolImpl(
         ...(batch && args.source === undefined ? args : stamp(args)),
         ...(batch ? { items: args.items.map((item: unknown) => isRecord(item) ? stamp(item) : item) } : {}),
       };
+    }
+    if (automationCreate) {
+      args = stripAutomationCreationAttribution(args);
+      if (context?.callerSessionId && context.callerSurface) {
+        args.createdBy = {
+          conversationId: context.callerSessionId,
+          ...(context.callerAutomation ? { automationId: context.callerAutomation.automationId } : {}),
+          surface: context.callerSurface,
+        };
+      }
     }
     // Stage 6: route through the liveness-gated `registry.callTool` so the idle
     // reaper cannot close the client mid-flight and a transport that closed

@@ -1041,6 +1041,8 @@ Use detail="lite" for lightweight browsing (names + descriptions only), or detai
               { ...(request.params._meta?.['rebel/captureProgressDigest'] === true ? { captureProgressDigest: true as const } : {}),
                 callerSessionId: typeof request.params._meta?.['rebel/callerSessionId'] === 'string'
                   ? request.params._meta['rebel/callerSessionId'] : undefined,
+                callerSurface: request.params._meta?.['rebel/callerSurface'] === 'desktop' || request.params._meta?.['rebel/callerSurface'] === 'cloud'
+                  ? request.params._meta['rebel/callerSurface'] : undefined,
                 callerAutomation: readCallerAutomation(request.params._meta?.['rebel/callerAutomation']),
                 dispatch: { ...captureToolDispatch(server.getClientCapabilities()?.experimental?.['files/readAuthority'], request.params._meta, extra), connectorDispatch: evidence }, dispatchFacts });
 

@@ -28,17 +28,17 @@ afterEach(() => {
 });
 
 describe("server caller-session metadata", () => {
-  async function startWith(): Promise<{ handler: (...args: any[]) => Promise<any>; callTool: ReturnType<typeof vi.fn> }> {
+  async function startWith(automations = false): Promise<{ handler: (...args: any[]) => Promise<any>; callTool: ReturnType<typeof vi.fn> }> {
     const config: PackageConfig = {
-      id: "RebelInbox", name: "Actions", transport: "http",
+      id: automations ? "RebelAutomations" : "RebelInbox", name: "Actions", transport: "http",
       base_url: "https://mcp.example.com/mcp", visibility: "default",
     };
     const callTool = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "created" }] });
     const client: McpClient = {
       connect: vi.fn(), close: vi.fn(), callTool,
       listTools: vi.fn().mockResolvedValue([{
-        name: "rebel_inbox_add", inputSchema: { type: "object", properties: {
-          title: { type: "string" }, source: { type: "object" }, references: { type: "array" },
+        name: automations ? "rebel_automations_create" : "rebel_inbox_add", inputSchema: { type: "object", properties: {
+          name: { type: "string" }, title: { type: "string" }, source: { type: "object" }, references: { type: "array" },
         } },
       }]),
     };
@@ -50,6 +50,19 @@ describe("server caller-session metadata", () => {
     await startServer({ configPaths: [], transport: "stdio" });
     return { handler: handlers.get(CallToolRequestSchema)!, callTool };
   }
+
+  it.each(["desktop", "cloud"] as const)("stamps a scheduled create from request metadata on %s without browser sessionId", async surface => {
+    const { handler, callTool } = await startWith(true);
+    const result = await handler({ params: {
+      name: "use_tool",
+      _meta: { "rebel/callerSessionId": "scheduled-run", "rebel/callerAutomation": { automationId: "parent", automationName: "Parent" }, "rebel/callerSurface": surface },
+      arguments: { package_id: "RebelAutomations", tool_id: "rebel_automations_create", args: { name: "Copy" } },
+    } }, { signal: new AbortController().signal, sendRequest: vi.fn() });
+    expect(result.isError).toBe(false);
+    expect(callTool).toHaveBeenCalledWith("rebel_automations_create", {
+      name: "Copy", createdBy: { conversationId: "scheduled-run", automationId: "parent", surface },
+    }, expect.anything());
+  });
 
   it.each([
     ["host automation metadata", { automationId: "intro-drafts", automationName: "Intro drafts" }, true],
