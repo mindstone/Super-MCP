@@ -64,6 +64,18 @@ describe("server caller-session metadata", () => {
     }, expect.anything());
   });
 
+  it.each(["desktop", "cloud"] as const)("keeps a validated host Role from request metadata on %s", async surface => {
+    const { handler, callTool } = await startWith();
+    const role = { space_id: "portable-space", slug: "customer-success", name: "Customer Success", operatorId: "/host/space::customer-success", contentHash: "hash" };
+    await handler({ params: { name: "use_tool", _meta: { "rebel/callerSessionId": "host-request-run", "rebel/callerSurface": surface,
+      "rebel/callerAutomation": { automationId: "review", automationName: "Weekly account review", role } },
+      arguments: { package_id: "RebelInbox", tool_id: "rebel_inbox_add", args: { title: "Follow up", source: { kind: "text", label: "Review" } } },
+    } }, { signal: new AbortController().signal, sendRequest: vi.fn() });
+    expect(callTool).toHaveBeenCalledWith("rebel_inbox_add", { title: "Follow up", source: {
+      kind: "automation", automationId: "review", automationName: "Weekly account review", role, sessionId: "host-request-run", label: "Review",
+    } }, expect.anything());
+  });
+
   it.each([
     ["host automation metadata", { automationId: "intro-drafts", automationName: "Intro drafts" }, true],
     ["malformed automation metadata", { automationId: 7 }, false],

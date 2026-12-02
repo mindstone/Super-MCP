@@ -1,3 +1,5 @@
+import { z } from 'zod';
+import type { CallerAutomation } from './handlers/useTool.js';
 import { initializeConnectorRenewalClient } from './auth/connectorRenewalClient.js';
 import { captureToolDispatch } from './fileReadProtocol.js';
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
@@ -125,11 +127,13 @@ type ManifestPackageEntry = {
 };
 
 /** Host request metadata naming the caller run's automation; anything malformed is ignored. */
-function readCallerAutomation(value: unknown): { automationId: string; automationName: string } | undefined {
+function readCallerAutomation(value: unknown): CallerAutomation | undefined {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
-  const { automationId, automationName } = value as Record<string, unknown>;
-  return typeof automationId === "string" && automationId.length > 0 && typeof automationName === "string"
-    ? { automationId, automationName } : undefined;
+  const { automationId, automationName, role } = value as Record<string, unknown>;
+  if (typeof automationId !== "string" || !automationId || typeof automationName !== "string") return undefined;
+  const parsedRole = z.object({ space_id: z.string().min(1), slug: z.string().min(1), name: z.string().min(1),
+    operatorId: z.string().min(1), contentHash: z.string().min(1) }).safeParse(role);
+  return { automationId, automationName, ...(parsedRole.success ? { role: parsedRole.data } : {}) };
 }
 
 /**

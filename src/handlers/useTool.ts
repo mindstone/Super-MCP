@@ -297,35 +297,60 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * Without a resolved run, an automation source keeps only the host's session
  * id (none when the caller is unknown) and anything else is left as given.
  */
+export interface CallerAutomation {
+  automationId: string;
+  automationName: string;
+  role?: { space_id: string; slug: string; name: string; operatorId: string; contentHash: string };
+}
+
 function attributeInboxItem(
   item: Record<string, unknown>,
   callerSessionId: string | undefined,
-  automation: { automationId: string; automationName: string } | undefined,
+  automation: CallerAutomation | undefined,
 ): Record<string, unknown> {
   const given = typeof item.source === "string"
     ? (item.source.trim() ? { kind: "text", label: item.source.trim() } : undefined)
     : item.source;
-  const kind = isRecord(given) ? given.kind : undefined;
+  const clean = isRecord(given) ? { ...given } : given;
+  if (isRecord(clean)) { delete clean.role; delete clean.runId; }
+  const kind = isRecord(clean) ? clean.kind : undefined;
   if (!automation) {
-    if (kind !== "automation" || !isRecord(given)) return item;
-    const source = { ...given };
-    delete source.sessionId;
-    if (callerSessionId) source.sessionId = callerSessionId;
-    return { ...item, source };
+    if (kind === "automation" && isRecord(clean)) {
+      delete clean.sessionId;
+      if (callerSessionId) clean.sessionId = callerSessionId;
+    }
+    return { ...item, ...(clean !== undefined ? { source: clean } : {}) };
   }
-  if (given !== undefined && given !== null && kind !== "text" && kind !== "workspace" && kind !== "automation") return item;
-  const label = isRecord(given) && kind !== "workspace" && typeof given.label === "string" ? given.label : undefined;
+  if (!automation.role && clean !== undefined && clean !== null && kind !== "text" && kind !== "workspace" && kind !== "automation") {
+    return { ...item, source: clean };
+  }
+  const givenLabel = isRecord(clean) && kind !== "workspace" && typeof clean.label === "string" ? clean.label : undefined;
+  const meetingEvidence = kind === "meeting" && isRecord(clean)
+    ? typeof clean.meetingTitle === "string" ? clean.meetingTitle
+      : typeof clean.meetingId === "string" ? `Meeting ${clean.meetingId}` : undefined
+    : undefined;
+  const label = givenLabel && meetingEvidence && givenLabel !== meetingEvidence
+    ? `${givenLabel} · ${meetingEvidence}` : givenLabel ?? meetingEvidence;
   const source = { kind: "automation", automationId: automation.automationId,
-    automationName: automation.automationName, sessionId: callerSessionId, ...(label !== undefined ? { label } : {}) };
-  const path = kind === "workspace" && isRecord(given) && typeof given.path === "string" ? given.path.trim() : "";
-  if (!path || !isRecord(given)) return { ...item, source };
-  // The connector accepts one reference (a path string or an object) as well as a list.
+    automationName: automation.automationName, sessionId: callerSessionId,
+    ...(automation.role ? { role: automation.role } : {}), ...(label !== undefined ? { label } : {}) };
   const references = item.references === undefined || item.references === null ? []
     : Array.isArray(item.references) ? item.references : [item.references];
-  const already = references.some(existing => (typeof existing === "string" && existing.trim() === path)
-    || (isRecord(existing) && existing.kind === "workspace" && typeof existing.path === "string" && existing.path.trim() === path));
-  const reference = { kind: "workspace", path: given.path, ...(typeof given.label === "string" ? { label: given.label } : {}) };
-  return { ...item, source, references: already ? references : [...references, reference] };
+  if (kind === "workspace" && isRecord(clean) && typeof clean.path === "string" && clean.path.trim()) {
+    const path = clean.path.trim();
+    const already = references.some(existing => (typeof existing === "string" && existing.trim() === path)
+      || (isRecord(existing) && existing.kind === "workspace" && typeof existing.path === "string" && existing.path.trim() === path));
+    const reference = { kind: "workspace", path: clean.path, ...(typeof clean.label === "string" ? { label: clean.label } : {}) };
+    return { ...item, source, references: already ? references : [...references, reference] };
+  }
+  // Preserve the model's meeting/conversation evidence while the host owns origin and Role.
+  const evidenceId = kind === "conversation" && isRecord(clean) ? clean.sessionId : undefined;
+  if (typeof evidenceId === "string" && evidenceId.trim()) {
+    const url = `rebel://${kind}/${encodeURIComponent(evidenceId)}`;
+    const already = references.some(ref => isRecord(ref) && ref.kind === "url" && ref.url === url);
+    return { ...item, source, references: already ? references : [...references, { kind: "url", url, ...(label ? { label } : {}) }] };
+  }
+  return { ...item, source };
 }
 
 type ConnectDiagnosticErrorClass =
@@ -550,7 +575,7 @@ export interface UseToolCallContext {
   callerSessionId?: string;
   callerSurface?: "desktop" | "cloud";
   /** The automation the caller's run belongs to, resolved by the host. */
-  callerAutomation?: { automationId: string; automationName: string };
+  callerAutomation?: CallerAutomation;
 }
 
 function stripAutomationCreationAttribution(args: Record<string, unknown>): Record<string, unknown> {

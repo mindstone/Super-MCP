@@ -180,6 +180,38 @@ describe("useTool — an Action an automation run creates links its run", () => 
     return mockClient.callTool.mock.calls.at(-1)![1];
   };
 
+  const role = { space_id: "portable-space", slug: "customer-success", name: "Customer Success", operatorId: "/host/space::customer-success", contentHash: "hash" };
+  it.each(["rebel_inbox_add", "rebel_inbox_propose"])("host-stamps Role on %s and keeps meeting/conversation evidence", async toolId => {
+    for (const given of [undefined, { kind: "automation", automationId: "forged", automationName: "Forged", role: { ...role, name: "Forged" }, runId: "forged" },
+      { kind: "meeting", meetingId: "meeting-1", meetingTitle: "Account review", role }, { kind: "conversation", sessionId: "evidence-chat", role }]) {
+      const sent = await call(toolId, { title: "Follow up", ...(given ? { source: given } : {}) }, { ...host, callerAutomation: { ...callerAutomation, role } });
+      expect(sent.source).toMatchObject({ ...runSource, role });
+      expect(sent.source).not.toHaveProperty("runId");
+      if (given?.kind === "conversation") expect(sent.references).toEqual([expect.objectContaining({ kind: "url", url: "rebel://conversation/evidence-chat" })]);
+      if (given?.kind === "meeting") expect(sent.source.label).toBe("Account review");
+    }
+  });
+  it("keeps meeting evidence beside a custom automation label", async () => {
+    const sent = await call("rebel_inbox_propose", { title: "Follow up", source: { kind: "meeting", meetingId: "m", meetingTitle: "Account review", label: "Weekly findings" } },
+      { ...host, callerAutomation: { ...callerAutomation, role } });
+    expect(sent.source).toEqual({ ...runSource, role, label: "Weekly findings · Account review" });
+  });
+  it("stamps a mixed batch with the host Role", async () => {
+    const sent = await call("rebel_inbox_add_many", { items: [
+      { title: "Bare" }, { title: "Workspace", source: brief },
+      { title: "Meeting", source: { kind: "meeting", meetingId: "m" } },
+      { title: "Conversation", source: { kind: "conversation", sessionId: "evidence" } },
+    ] }, { ...host, callerAutomation: { ...callerAutomation, role } });
+    for (const entry of sent.items) expect(entry.source).toMatchObject({ ...runSource, role });
+    expect(sent.items[1].references).toEqual([brief]);
+  });
+  it.each(["automation", "text", "workspace", "meeting", "conversation", "role"])("strips a forged Role and runId from %s without a host automation", async kind => {
+    const sent = await call("rebel_inbox_propose", { title: "Forged", source: { kind, label: "Evidence", path: "brief.md", sessionId: "forged-session", role, runId: "forged" } }, { callerSessionId: "host-run" });
+    expect(sent.source).not.toHaveProperty("role");
+    expect(sent.source).not.toHaveProperty("runId");
+    if (kind === "automation") expect(sent.source.sessionId).toBe("host-run");
+  });
+
   it.each(["rebel_inbox_add", "rebel_inbox_propose"])("moves a workspace source into references for %s", async toolId => {
     expect(await call(toolId, { title: "Review intro", source: brief }, host))
       .toEqual({ title: "Review intro", source: runSource, references: [brief] });
