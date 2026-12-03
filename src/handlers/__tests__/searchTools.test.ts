@@ -238,6 +238,50 @@ describe("search_tools BM25 cache and build coordination", () => {
   });
 });
 
+describe("search_tools package-scoped ranking", () => {
+  beforeEach(() => {
+    vi.resetModules();
+    vi.clearAllMocks();
+  });
+
+  it.each([
+    { otherToolCount: 11, limit: 5 },
+    { otherToolCount: 51, limit: 30 },
+  ])("returns a scoped match behind $otherToolCount higher-ranked tools with limit $limit", async ({ otherToolCount, limit }) => {
+    const { handleSearchTools } = await import("../searchTools.js");
+    // The BM25 mock ranks documents in insertion order, with descending scores.
+    const registry = createRegistry(["pkg-other", "pkg-target"]);
+    const catalog = createCatalogStub({
+      etag: () => "etag-scoped-cut",
+      getPackageTools: (packageId) => packageId === "pkg-other"
+        ? Array.from({ length: otherToolCount }, (_, index) => createCachedTool(packageId, `tool_${index}`))
+        : [createCachedTool(packageId)],
+    });
+
+    const parsed = parseSearchResult(await handleSearchTools(
+      { query: "tool", limit, packages: ["pkg-target"] }, registry, catalog,
+    ));
+
+    expect(parsed.results).toEqual([
+      expect.objectContaining({ tool_id: "pkg-target__tool" }),
+    ]);
+  });
+
+  it("normalizes relevance against the best scoped match before applying the threshold", async () => {
+    const { handleSearchTools } = await import("../searchTools.js");
+    const registry = createRegistry(["pkg-other", "pkg-target"]);
+    const catalog = createCatalogStub({ etag: () => "etag-scoped-threshold" });
+
+    const parsed = parseSearchResult(await handleSearchTools(
+      { query: "tool", limit: 5, threshold: 1, packages: ["pkg-target"] }, registry, catalog,
+    ));
+
+    expect(parsed.results).toEqual([
+      expect.objectContaining({ tool_id: "pkg-target__tool", relevance_score: 1 }),
+    ]);
+  });
+});
+
 describe("search_tools results carry argument names", () => {
   beforeEach(() => {
     vi.resetModules();

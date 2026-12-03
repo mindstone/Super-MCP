@@ -181,8 +181,10 @@ export async function handleSearchTools(
 
   const { engine, toolMap } = await buildBM25Index(packagesView, catalog);
 
-  // Search with BM25
-  const searchResults = engine.search(query, Math.min(limit * 2, 50));
+  // Scoped searches must filter before cutting results or normalizing scores.
+  const searchResults = engine
+    .search(query, packages?.length ? toolMap.size : Math.min(limit * 2, 50))
+    .filter(([toolId]) => !packages?.length || packages.includes(toolMap.get(toolId)?.package_id!));
 
   // Build results with relevance scores
   const results: Array<ToolInfo & { relevance_score: number }> = [];
@@ -195,10 +197,6 @@ export async function handleSearchTools(
   for (const [toolId, rawScore] of searchResults) {
     const tool = toolMap.get(toolId);
     if (!tool) continue;
-
-    if (packages && packages.length > 0) {
-      if (!packages.includes(tool.package_id!)) continue;
-    }
 
     const normalizedScore = maxScore > 0 ? rawScore / maxScore : 0;
     if (normalizedScore < threshold) continue;
