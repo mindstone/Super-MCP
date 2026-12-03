@@ -10,7 +10,7 @@ import type { ChildToolCallContext } from "./fileReadProtocol.js";
 import { argsSkeleton, createSchemaHash } from "./summarize.js";
 import { getLogger } from "./logging.js";
 import { oauthErrorLogText } from "./auth/oauthErrorLogging.js";
-import { mentionsStatus401 } from "./auth/authLikeVocabulary.js";
+import { isAuthLikeError } from "./auth/authLikeVocabulary.js";
 import { ERROR_CODES } from "./types.js";
 import { redactConnectorSecrets } from "./connectorLabels.js";
 import { homeFailureOf, type HomeFailure } from "./clients/packageHomeClient.js";
@@ -917,20 +917,15 @@ export class Catalog implements CatalogView {
     return cached.status === "connecting";
   }
 
+  /**
+   * Sign-in needed only on evidence the sign-in itself failed: super-mcp's own
+   * auth code, or the shared auth-like classifier on the original failure (the
+   * registry wraps it in advice that must not decide). Text that merely names
+   * OAuth (the SDK's discovery errors) is a failure to retry.
+   */
   private isAuthError(error: unknown): boolean {
-    if (!(error instanceof Error)) {
-      return false;
-    }
-    const message = error.message.toLowerCase();
-    return (
-      (error as { code?: unknown }).code === ERROR_CODES.AUTH_REQUIRED ||
-      error.name === "UnauthorizedError" ||
-      message.includes("oauth") ||
-      mentionsStatus401(message) ||
-      message.includes("unauthorized") ||
-      message.includes("invalid_token") ||
-      message.includes("authorization")
-    );
+    const underlying = (error as { originalError?: unknown } | null)?.originalError ?? error;
+    return (error as { code?: unknown } | null)?.code === ERROR_CODES.AUTH_REQUIRED || isAuthLikeError(underlying);
   }
 
   // Resource URI mapping for MCP Apps support

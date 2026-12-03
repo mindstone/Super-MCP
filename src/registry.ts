@@ -170,12 +170,10 @@ function classifyTransientConnectFailure(error: unknown): TransientConnectFailur
 }
 
 function isAuthConnectFailure(config: PackageConfig, error: unknown): boolean {
-  return config.transport === "http" && error instanceof Error && (
-    // isAuthLikeError covers the name, a numeric 401 (an empty-body 401 carries
-    // it only in `.code`), "unauthorized", "invalid_token" and a 401 in the text.
-    isAuthLikeError(error) ||
-    error.message.includes("authorization")
-  );
+  // isAuthLikeError covers the name, a numeric 401 (an empty-body 401 carries
+  // it only in `.code`), the sign-in vocabulary and a 401 in the text. Text
+  // that merely names OAuth or authorization is not sign-in needed.
+  return config.transport === "http" && error instanceof Error && isAuthLikeError(error);
 }
 
 function clientFromConnectOutcome(outcome: ConnectOutcome | McpClient): McpClient | undefined {

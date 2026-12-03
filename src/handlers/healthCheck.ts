@@ -3,6 +3,7 @@ import { Catalog } from "../catalog.js";
 import { PackageConfig } from "../types.js";
 import { getLogger } from "../logging.js";
 import { coerceStringifiedBoolean } from "../utils/normalizeInput.js";
+import { isAuthLikeError } from "../auth/authLikeVocabulary.js";
 import { connectorCommandLabel, connectorUrlLabel, redactConnectorSecrets } from "../connectorLabels.js";
 
 const logger = getLogger();
@@ -154,7 +155,7 @@ export async function handleHealthCheckAll(
           diagnostic.suggested_actions.push(`Install the MCP server: ${connectorCommandLabel(pkg.command)}`);
         } else if (errorMessage.includes("EACCES") || errorMessage.includes("permission")) {
           diagnostic.suggested_actions.push(`Check file permissions for: ${connectorCommandLabel(pkg.command)}`);
-        } else if (errorMessage.includes("auth")) {
+        } else if (isAuthLikeError(error)) {
           diagnostic.suggested_actions.push(`Check authentication credentials`);
         }
         

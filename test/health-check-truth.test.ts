@@ -52,6 +52,15 @@ describe('health tools preserve observed sign-in challenges', () => {
     expect(all.packages[0]).not.toHaveProperty('requires_auth');
   });
 
+  it.each([
+    ['HTTP 503 trying to load OAuth metadata from https://auth.example.test/.well-known/oauth-authorization-server', []],
+    ['Unauthorized', ['Check authentication credentials']],
+  ])('advises checking credentials only for a real sign-in failure: %s', async (message, actions) => {
+    const registry = registryFor(async () => { throw new Error(message); });
+    const all = parse(await handleHealthCheckAll({}, registry, catalog));
+    expect(all.packages[0].suggested_actions).toEqual(actions);
+  });
+
   it('retains the healthCheck-only test-registry fallback', async () => {
     const registry = { healthCheck: vi.fn(async () => 'ok') } as unknown as PackageRegistry;
     expect(parse(await handleHealthCheckPackage({ package_id: pkg.id }, registry, catalog)))

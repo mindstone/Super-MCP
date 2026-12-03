@@ -15,7 +15,8 @@ import { SimpleOAuthProvider, RefreshOnlyOAuthProvider } from "../auth/providers
 import { OAUTH_REDIRECT_URI_REJECTED_CODE } from "../auth/authorizeProbe.js";
 import { isAuthLikeError } from "../auth/authLikeVocabulary.js";
 import type { OAuthErrorSummary, StaticOAuthCredentials } from "../auth/providers/simple.js";
-import { runRefreshTransaction, REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE } from "../auth/refreshTransaction.js";
+import { runRefreshTransaction } from "../auth/refreshTransaction.js";
+import { REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE } from "../auth/providers/simple.js";
 import { oauthErrorLogText } from "../auth/oauthErrorLogging.js";
 
 const logger = getLogger();

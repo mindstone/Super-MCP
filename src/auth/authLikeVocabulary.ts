@@ -42,6 +42,9 @@ export function isAuthLikeError(error: unknown): boolean {
   if (!(error instanceof Error)) return isAuthLikeErrorMessageText(String(error));
   return (
     error.name === "UnauthorizedError" ||
+    // The SDK's invalid_token answer, and the HTTP client's exit after it
+    // cleared tokens; neither message need use a sign-in word.
+    error.name === "InvalidTokenError" ||
     (error as { code?: unknown }).code === 401 ||
     isAuthLikeErrorMessageText(error.message)
   );

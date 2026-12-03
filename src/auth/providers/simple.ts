@@ -1,5 +1,6 @@
 import { getConnectorRenewalClient, renewalTokensFromDisk } from "../connectorRenewalClient.js";
 import type { OAuthClientProvider, OAuthDiscoveryState } from "@modelcontextprotocol/sdk/client/auth.js";
+import { TemporarilyUnavailableError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { getLogger } from "../../logging.js";
 import { getOAuthClientIdentity } from "../../clientIdentity.js";
 import { spawn } from "child_process";
@@ -15,9 +16,24 @@ import {
   type AuthorizeProbeVerdict,
 } from "../authorizeProbe.js";
 
+/** Shown when a connector's service, not the person's sign-in, failed: the connection retries. */
+export const REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE = "This connector's service didn't respond just now. It'll retry automatically.";
+
 const logger = getLogger();
 const OAUTH_TOKEN_DIR_ENV = "SUPER_MCP_OAUTH_TOKEN_DIR";
 export const OAUTH_BROWSER_UNAVAILABLE_CODE = "OAUTH_BROWSER_UNAVAILABLE";
+
+/**
+ * Whether two authorization server URLs name the same server, as the SDK
+ * compares the issuer stamped on stored tokens: parsed, tolerating one
+ * trailing slash.
+ */
+function sameAuthorizationServer(a: string, b: string): boolean {
+  const [x, y] = [a, b].map(url => {
+    try { return new URL(url).href; } catch { return url; }
+  });
+  return x === y || x.replace(/\/$/, "") === y.replace(/\/$/, "");
+}
 
 function getOAuthTokenStoragePath(): string {
   return process.env[OAUTH_TOKEN_DIR_ENV] || path.join(homedir(), ".super-mcp", "oauth-tokens");
@@ -324,10 +340,31 @@ export class SimpleOAuthProvider implements OAuthClientProvider {
     return this.tokenEndpoint !== undefined && raw === this.tokenEndpoint;
   }
   saveDiscoveryState(state: OAuthDiscoveryState): void {
+    this.refuseFallbackThatWouldDiscardTokens(state);
     this.tokenEndpoint = new URL(state.authorizationServerMetadata?.token_endpoint ?? '/token', state.authorizationServerUrl).href;
     // Derived only from the latest discovery; do not retain an old preference.
     this.supportsPublicClientRegistration =
       state.authorizationServerMetadata?.token_endpoint_auth_methods_supported?.includes("none") ?? false;
+  }
+
+  /**
+   * When protected-resource metadata fails or names no authorization server,
+   * the SDK falls back to the connector's own origin. If the stored tokens are
+   * stamped with a different authorization server, the SDK would then treat
+   * them as absent and ask the person to sign in again, though only discovery
+   * failed. Refuse that attempt as temporary, so it is retried and the tokens
+   * are kept. Unstamped tokens are not checked: the SDK accepts them anywhere.
+   */
+  private refuseFallbackThatWouldDiscardTokens(state: OAuthDiscoveryState): void {
+    if (state.resourceMetadata?.authorization_servers?.length) return;
+    const stamped = this.savedTokens?.issuer;
+    if (typeof stamped !== "string" || sameAuthorizationServer(stamped, state.authorizationServerUrl)) return;
+    logger.warn("Authorization server discovery fell back to the connector origin; retrying instead of asking to sign in", {
+      package_id: this.packageId,
+      token_authorization_server: stamped,
+      fallback_authorization_server: state.authorizationServerUrl,
+    });
+    throw new TemporarilyUnavailableError(REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE);
   }
 
   get allCredentialsInvalidationCount(): number {

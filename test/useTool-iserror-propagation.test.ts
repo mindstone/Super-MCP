@@ -174,6 +174,8 @@ describe("useTool connect diagnostics", () => {
   it.each([
     ["fetch failed", false],
     ["HTTP 401 Unauthorized", true],
+    // The SDK's discovery error names OAuth; a service that failed is not a sign-in that ran out.
+    ["HTTP 503 trying to load OAuth metadata from https://auth.example.test/.well-known/oauth-authorization-server", false],
   ])("diagnoses a registry-wrapped %s from the original error", async (originalText, isAuth) => {
     const original = new Error(originalText);
     const wrapped = Object.assign(

@@ -12,12 +12,12 @@ import { oauthErrorLogFields, oauthErrorLogText } from "./oauthErrorLogging.js";
 import {
   SimpleOAuthProvider,
   OBTAINED_AT_FIELD,
+  REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE,
   stripObtainedAtStamp,
   type OAuthErrorSummary,
 } from "./providers/simple.js";
 import { withTokenRefreshLock } from "./tokenRefreshLock.js";
 
-export const REFRESH_TEMPORARILY_UNAVAILABLE_MESSAGE = "This connector's service didn't respond just now. It'll retry automatically.";
 const logger = getLogger();
 const renewalOperations = new Map<string, { opId: string; publication?: { permit: RenewalPermit; outcome: RenewalOutcome } }>();
 
