@@ -404,7 +404,18 @@ async function ensureDirectoryWithinRealRoot(
       if (code !== "ENOENT") {
         throw error;
       }
-      await fs.mkdir(current);
+      try {
+        await fs.mkdir(current);
+      } catch (mkdirError) {
+        // A parallel export may have made the same folder since the check above.
+        if (!isRecord(mkdirError) || mkdirError.code !== "EEXIST") {
+          throw mkdirError;
+        }
+        const raced = await fs.lstat(current);
+        if (!raced.isDirectory() && !raced.isSymbolicLink()) {
+          throw new Error("output_file parent path must contain only directories.");
+        }
+      }
     }
 
     realCurrent = await fs.realpath(current);

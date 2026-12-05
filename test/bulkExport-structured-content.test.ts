@@ -43,7 +43,7 @@ describe("bulk_export result payloads", () => {
       getTool: () => ({ tool: { annotations: { readOnlyHint: true } } }),
     } as unknown as Catalog;
 
-    const run = async (options: Partial<BulkExportInput> = {}): Promise<BulkExportOutput> => {
+    const runText = async (options: Partial<BulkExportInput> = {}): Promise<string> => {
       const result = await handleBulkExport({
         package_id: "example",
         tool_id: "list_attendees",
@@ -52,10 +52,11 @@ describe("bulk_export result payloads", () => {
         items_path: "attendees",
         ...options,
       }, registry, catalog);
-      return JSON.parse(result.content[0].text);
+      return result.content[0].text;
     };
+    const run = async (options: Partial<BulkExportInput> = {}): Promise<BulkExportOutput> => JSON.parse(await runText(options));
     const readOutput = () => fs.readFile(path.join(workspace, ".rebel", "exports", "attendees.ndjson"), "utf8");
-    return { run, callTool, readOutput };
+    return { run, runText, callTool, readOutput };
   }
 
   it("exports to a file whose name is close to the 255-byte limit (FOX-11742)", async () => {
@@ -66,6 +67,43 @@ describe("bulk_export result payloads", () => {
     const exportsDir = path.join(workspace, ".rebel", "exports");
     expect(await fs.readFile(path.join(exportsDir, name), "utf8")).toContain('"id":1');
     expect(await fs.readdir(exportsDir)).toEqual([name]);
+  });
+
+  it("exports when a parallel export creates the same new folder first (FOX-14257)", async () => {
+    const { run } = createHarness({ content: [{ type: "text", text: JSON.stringify({ attendees: [{ id: 1 }] }) }] });
+    const realMkdir = fs.mkdir.bind(fs);
+    const mkdir = vi.spyOn(fs, "mkdir").mockImplementation((async (dir: string, options?: unknown) => {
+      if (String(dir).endsWith(`${path.sep}shared`)) {
+        // The other export wins the race: the folder now exists, so this mkdir fails.
+        await realMkdir(dir, { recursive: true });
+        throw Object.assign(new Error(`EEXIST: file already exists, mkdir '${dir}'`), { code: "EEXIST" });
+      }
+      return realMkdir(dir, options as never);
+    }) as typeof fs.mkdir);
+    try {
+      const output = await run({ output_file: "shared/a.ndjson" });
+      expect(output.errors ?? []).toEqual([]);
+      expect(await fs.readFile(path.join(workspace, ".rebel", "exports", "shared", "a.ndjson"), "utf8")).toContain('"id":1');
+    } finally {
+      mkdir.mockRestore();
+    }
+  });
+
+  it("refuses when a file, not a folder, appears at the new folder's path during the race (FOX-14257)", async () => {
+    const { runText } = createHarness({ content: [{ type: "text", text: JSON.stringify({ attendees: [{ id: 1 }] }) }] });
+    const realMkdir = fs.mkdir.bind(fs);
+    const mkdir = vi.spyOn(fs, "mkdir").mockImplementation((async (dir: string, options?: unknown) => {
+      if (String(dir).endsWith(`${path.sep}shared`)) {
+        await fs.writeFile(dir, "not a folder");
+        throw Object.assign(new Error(`EEXIST: file already exists, mkdir '${dir}'`), { code: "EEXIST" });
+      }
+      return realMkdir(dir, options as never);
+    }) as typeof fs.mkdir);
+    try {
+      expect(await runText({ output_file: "shared/a.ndjson" })).toContain("output_file parent path must contain only directories");
+    } finally {
+      mkdir.mockRestore();
+    }
   });
 
   it("exports structuredContent rows and uses its next-page token", async () => {
