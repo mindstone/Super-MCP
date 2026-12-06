@@ -294,3 +294,19 @@ describe('StdioMcpClient workspace env propagation', () => {
     expect(getConnectTransportOptions().env).toBeUndefined();
   });
 });
+
+it.each(['desktop', 'cloud'])('resolves %s coordinator paths and proxy exclusions only in the launch env', async host => {
+  vi.stubEnv('MCP_HOST_BRIDGE_STATE', `/fixture/${host}/bridge.json`);
+  vi.stubEnv('NO_PROXY', 'corporate.test');
+  vi.stubEnv('no_proxy', 'localhost');
+  const storedEnv = { MCP_RENEWAL_COORDINATOR_STATE: '{{BRIDGE_STATE_PATH}}', KEEP: 'fixture' };
+  try {
+    const client = createClient(storedEnv);
+    await client.connect();
+    expect(getConnectTransportOptions().env).toMatchObject({
+      MCP_RENEWAL_COORDINATOR_STATE: `/fixture/${host}/bridge.json`,
+      NO_PROXY: 'corporate.test,localhost,127.0.0.1', no_proxy: 'corporate.test,localhost,127.0.0.1', KEEP: 'fixture',
+    });
+    expect(storedEnv).toEqual({ MCP_RENEWAL_COORDINATOR_STATE: '{{BRIDGE_STATE_PATH}}', KEEP: 'fixture' });
+  } finally { vi.unstubAllEnvs(); }
+});

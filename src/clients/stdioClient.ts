@@ -671,6 +671,16 @@ export class StdioMcpClient implements McpClient {
     const workspacePath = getWorkspacePath();
 
     let mergedEnv: Record<string, string> | undefined = this.config.env;
+    // Resolve host-only bridge/proxy values at spawn, never in the synced config.
+    if (mergedEnv?.MCP_RENEWAL_COORDINATOR_STATE) {
+      const statePath = mergedEnv.MCP_RENEWAL_COORDINATOR_STATE === '{{BRIDGE_STATE_PATH}}'
+        ? process.env.MCP_HOST_BRIDGE_STATE || process.env.MINDSTONE_REBEL_BRIDGE_STATE
+        : mergedEnv.MCP_RENEWAL_COORDINATOR_STATE;
+      if (!statePath) throw new Error('Renewal coordinator bridge unavailable');
+      const noProxy = [...new Set([process.env.NO_PROXY, process.env.no_proxy, mergedEnv.NO_PROXY, mergedEnv.no_proxy, '127.0.0.1']
+        .flatMap(value => value?.split(',').map(host => host.trim()).filter(Boolean) ?? []))].join(',');
+      mergedEnv = { ...mergedEnv, MCP_RENEWAL_COORDINATOR_STATE: statePath, NO_PROXY: noProxy, no_proxy: noProxy };
+    }
     if (workspacePath) {
       if (
         this.config.env?.MCP_WORKSPACE_PATH &&
@@ -681,7 +691,7 @@ export class StdioMcpClient implements McpClient {
           had_catalog_value: true,
         });
       }
-      mergedEnv = { ...(this.config.env ?? {}), MCP_WORKSPACE_PATH: workspacePath };
+      mergedEnv = { ...(mergedEnv ?? {}), MCP_WORKSPACE_PATH: workspacePath };
     }
 
     // Declared-Space symlink roots have exactly two consumers. The openai-image
