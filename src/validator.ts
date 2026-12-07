@@ -21,8 +21,6 @@ import { getLogger } from "./logging.js";
 // dedicated class + fixtures if an upstream ever needs one.
 const DRAFT_2020_12_MARKER = "/draft/2020-12/";
 
-const logger = getLogger();
-
 export class ValidationError extends Error {
   code: number;
   errors: any[];
@@ -43,12 +41,17 @@ export interface ValidationResult {
   strippedArgs: string[];
 }
 
+export interface ValidatorLogger {
+  debug(message: string, data?: Record<string, unknown>): void;
+  warn(message: string, data?: Record<string, unknown>): void;
+}
+
 export class Validator {
   private readonly ajvDraft07: Ajv;
   private readonly ajv2020: Ajv2020;
   private injectedSchemaCache = new WeakMap<object, object>();
 
-  constructor() {
+  constructor(private readonly logger?: ValidatorLogger) {
     const options = {
       strict: false as const,  // allow unknown formats/keywords from upstream schemas
       allErrors: true,
@@ -71,6 +74,7 @@ export class Validator {
    *  top-level properties when `additionalProperties: false`. Returns validation
    *  status, Ajv errors, and names of stripped properties. */
   validate(schema: any, data: any, context?: { package_id?: string; tool_id?: string }): ValidationResult {
+    const logger = this.logger ?? getLogger();
     logger.debug("Validating arguments", {
       package_id: context?.package_id,
       tool_id: context?.tool_id,
