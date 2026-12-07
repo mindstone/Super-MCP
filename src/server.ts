@@ -58,6 +58,7 @@ import { createPackageServer } from "./packageEndpoint.js";
 import { buildDispatchLabel, withDispatchLabel } from "./dispatchErrors.js";
 import type { UseToolDispatchFacts } from "./handlers/useTool.js";
 import { resolveToolTarget } from "./toolTargetResolution.js";
+import { USE_TOOLS_DESCRIPTION, USE_TOOLS_INPUT_JSON_SCHEMA } from "./useToolsContract.js";
 
 // FM6 (260706_mcp-oauth-fm6-graceful-drain): give an in-flight single-use
 // refresh-token rotation time to finish its atomic persist before we exit, so a
@@ -585,6 +586,8 @@ export async function startServer(options: {
     ownerInfo,
     healthOwnerId,
   } = options;
+  // Host interception capability for this router process only; grants no authority.
+  const hostBatchExecution = process.env.SUPER_MCP_HOST_BATCH_EXECUTION === '1';
   
   const paths = configPaths || (configPath ? [configPath] : ["super-mcp-config.json"]);
 
@@ -781,6 +784,11 @@ Use detail="lite" for lightweight browsing (names + descriptions only), or detai
               ],
             },
           },
+          ...(hostBatchExecution ? [{
+            name: "use_tools",
+            description: USE_TOOLS_DESCRIPTION,
+            inputSchema: { ...USE_TOOLS_INPUT_JSON_SCHEMA, type: 'object' as const },
+          }] : []),
           {
             name: "bulk_export",
             description: "Run a read-only package tool across multiple pages and stream the results to an NDJSON file in the workspace. Use this for large exports that should bypass use_tool truncation and continuation handling.",
@@ -1052,6 +1060,12 @@ Use detail="lite" for lightweight browsing (names + descriptions only), or detai
                 callerAutomation: readCallerAutomation(request.params._meta?.['rebel/callerAutomation']),
                 dispatch: { ...captureToolDispatch(server.getClientCapabilities()?.experimental?.['files/readAuthority'], request.params._meta, extra), connectorDispatch: evidence }, dispatchFacts });
 
+          case "use_tools":
+            return {
+              isError: true,
+              content: [{ type: 'text', text: 'use_tools must be run by the host. Super-MCP never executes batches; use use_tool for individual calls.' }],
+            };
+
           case "bulk_export":
             return await handleBulkExport(args as any, registry, catalog, extra?.signal,
               captureToolDispatch(server.getClientCapabilities()?.experimental?.['files/readAuthority'], request.params._meta, extra));
@@ -1073,7 +1087,7 @@ Use detail="lite" for lightweight browsing (names + descriptions only), or detai
 
           case "get_help":
             return await withDiscoveryWatchdog("get_help", () =>
-              handleGetHelp(args as any, registry, catalog, catalogRefresher));
+              handleGetHelp(args as any, registry, catalog, catalogRefresher, hostBatchExecution));
 
           case "restart_package":
             return await handleRestartPackage(args as any, registry, catalog, catalogRefresher);

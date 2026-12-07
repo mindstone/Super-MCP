@@ -32,6 +32,8 @@ Super MCP Router allows you to configure multiple MCP servers (both local stdio 
 - `health_check` - Check the status of a specific package
 - `restart_package` - Hot-reload a package's credentials without restarting Super-MCP
 
+A host that runs batches itself can set `SUPER_MCP_HOST_BATCH_EXECUTION=1` to list `use_tools`; SuperMCP never runs batches itself and refuses direct `use_tools` calls.
+
 ### Discovery snapshots
 
 Discovery is a read of Super MCP's latest health-gated catalog snapshot. The passive discovery tools—`list_tool_packages`, `list_tools`, `get_tool_details`, `search_tools`, and package help from `get_help`—do not wait for packages to connect. Unreachable or unauthenticated packages are reported with their catalog status and retry information instead of delaying every other package.

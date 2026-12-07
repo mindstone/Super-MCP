@@ -5,12 +5,14 @@ import type {
 } from "../catalog.js";
 import { coerceStringifiedNumber } from "../utils/normalizeInput.js";
 import { connectorUrlLabel } from "../connectorLabels.js";
+import { USE_TOOLS_DESCRIPTION } from "../useToolsContract.js";
 
 export async function handleGetHelp(
   input: { topic?: string; package_id?: string; error_code?: number },
   packagesView: PackageMetadataView,
   catalog: CatalogView,
   refreshScheduler?: CatalogRefreshScheduler,
+  hostBatchExecution = false,
 ): Promise<any> {
   let { topic = "getting_started", package_id, error_code } = input;
 
@@ -27,7 +29,7 @@ export async function handleGetHelp(
     helpContent = getPackageHelp(package_id, packagesView, catalog, refreshScheduler);
   }
   else {
-    helpContent = getTopicHelp(topic);
+    helpContent = getTopicHelp(topic, hostBatchExecution);
   }
 
   return {
@@ -41,7 +43,7 @@ export async function handleGetHelp(
   };
 }
 
-export function getTopicHelp(topic: string): string {
+export function getTopicHelp(topic: string, hostBatchExecution = false): string {
   const helpTopics: Record<string, string> = {
     getting_started: `# Getting Started with Super-MCP
 
@@ -265,6 +267,12 @@ Different packages offer different capabilities:
 - Consider rate limits for API packages`,
   };
 
+  if (hostBatchExecution) {
+    helpTopics.use_tools = `# use_tools\n\n${USE_TOOLS_DESCRIPTION}`;
+    for (const related of ['getting_started', 'workflow', 'tool_discovery']) {
+      if (helpTopics[related]) helpTopics[related] += `\n\n## Several calls with use_tools\n${USE_TOOLS_DESCRIPTION}`;
+    }
+  }
   return helpTopics[topic] || `Unknown help topic: ${topic}. Available topics: ${Object.keys(helpTopics).join(", ")}`;
 }
 

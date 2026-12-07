@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Unreleased
 
 ### Added
+- A host that runs tool batches itself can set `SUPER_MCP_HOST_BATCH_EXECUTION=1` to have `use_tools` listed. SuperMCP never runs a batch itself and refuses a direct `use_tools` call.
 - Compatible hosts can now check file permissions before a local connector reads a tool input, including files reached through a symlink. Connectors must declare their file inputs to use this experimental protocol; older clients keep their existing file restrictions. Files that exist only on a remote connector machine keep that machine's existing restrictions. See [file-read preflight](README.md#file-read-preflight-experimental-v1) for connector setup and forwarding compatibility.
 - `/stats` exposes per-package `refresh_refused_count` for confirmed dead OAuth grants and a stable `router.started_at`, so hosts can count refused renewals across snapshots.
 - **`POST /api/shutdown`** starts the same clean shutdown as SIGTERM, for a host that cannot send a catchable SIGTERM (on Windows, Node's `kill()` ends the process at once, so connectors got no clean stop). Local only; refused when the request carries an `Origin` header, and, when the router was started with `--rebel-owner-id`, unless the `x-super-mcp-owner-id` header matches it.
