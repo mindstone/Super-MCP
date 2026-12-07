@@ -570,6 +570,35 @@ describe("useTool — Stage 0 schema-driven auto-repair", () => {
     expect(superMcp?.normalisations).toEqual(["auto_repair_coerce:sections"]);
   });
 
+  it('dispatches canvas row completion unchanged and refuses an unadvertised stored checklist map', async () => {
+    // Keep this fixture self-contained: the public router has no dependency on Rebel's view schemas.
+    const schema = {
+      type: 'object', additionalProperties: false,
+      properties: { title: { type: 'string' }, sections: { type: 'array', items: {
+        type: 'object', properties: { type: { const: 'outline' }, key: { type: 'string' }, items: {
+          type: 'array', items: { type: 'object', properties: {
+            id: { type: 'string' }, parentId: { type: ['string', 'null'] }, label: { type: 'string' }, done: { type: 'boolean' },
+          }, required: ['id', 'parentId', 'label'], additionalProperties: false },
+        } }, required: ['type', 'key', 'items'], additionalProperties: false,
+      } } }, required: ['title', 'sections'],
+    };
+    const { mockRegistry, mockCatalog, validator, mockClient } = createMocks(schema, {
+      packageId: 'RebelCanvas', toolIds: ['rebel_canvas_view'],
+    });
+    const args = { title: 'Launch', sections: [{ type: 'outline', key: 'launch', items: [
+      { id: 'plan', parentId: null, label: 'Plan', done: true },
+      { id: 'review', parentId: 'plan', label: 'Review', done: false },
+    ] }] };
+    const call = { package_id: 'RebelCanvas', tool_id: 'rebel_canvas_view', args, max_output_chars: null };
+    expect((await handleUseTool(call, mockRegistry, mockCatalog, validator)).isError).toBe(false);
+    expect(mockClient.callTool).toHaveBeenCalledWith('rebel_canvas_view', args);
+
+    mockClient.callTool.mockClear();
+    await expect(handleUseTool({ ...call, args: { ...args, outlineChecks: { launch: { plan: true, review: false } } } },
+      mockRegistry, mockCatalog, validator)).rejects.toMatchObject({ code: -33003, message: expect.stringContaining('Unknown fields: outlineChecks') });
+    expect(mockClient.callTool).not.toHaveBeenCalled();
+  });
+
   // A union branch with no type accepts strings, so a string there is already valid:
   // repairing an unrelated field must never also parse it (FOX-7659 review).
   it("keeps a string an untyped union branch accepts while repairing another field", async () => {
