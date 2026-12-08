@@ -14,12 +14,19 @@ import PQueue from "p-queue";
 import { getToolTimeout, McpClient, PackageConfig, ReadResourceResult } from "../types.js";
 import { getLogger } from "../logging.js";
 import { getMcpClientInfo } from "../clientIdentity.js";
-import { commandBasename, connectorCommandLabel } from "../connectorLabels.js";
 import {
-  ARGUMENTS_IN_COMMAND_MESSAGE,
-  hasArgumentsInCommand,
+  commandBasename,
+  connectorProgramLabel,
+  redactConnectorSecrets,
+  WINDOWS_COMMAND_LINE_LABEL,
+} from "../connectorLabels.js";
+import {
   isLineBreakRefusal,
   LINE_BREAK_MESSAGE,
+  windowsLaunch,
+  WindowsLaunchRefusal,
+  windowsSplitEnvironment,
+  type WindowsLaunch,
 } from "./windowsCommand.js";
 
 const logger = getLogger();
@@ -453,6 +460,7 @@ export class StdioMcpClient implements McpClient {
   // Spawn-level 'error' event message (e.g. ENOENT), if the SDK surfaced one via
   // transport.onerror during this connect attempt.
   private spawnErrorMessage: string | null = null;
+  private windowsLaunchKind?: Exclude<WindowsLaunch["kind"], "as_configured">;
   // Whether the child process was observed to close during this connect attempt.
   // NOTE: the installed @modelcontextprotocol/sdk (1.28.0) drops the child's exit
   // CODE in its onclose handler (`(_code) => ...`), so the numeric exit code is
@@ -645,7 +653,13 @@ export class StdioMcpClient implements McpClient {
     const lines = [...this.stderrRing];
     if (this.stderrPartial.length > 0) lines.push(this.stderrPartial);
     if (lines.length === 0) return null;
-    return this.redactFilesystemRoots(lines.join("\n"));
+    return this.redactConnectDiagnostic(lines.join("\n"));
+  }
+
+  private redactConnectDiagnostic(text: string | null): string | null {
+    const redacted = this.redactFilesystemRoots(text);
+    if (redacted === null || !this.windowsLaunchKind) return redacted;
+    return redactConnectorSecrets(redacted, this.config, true);
   }
 
   async connect(): Promise<void> {
@@ -711,21 +725,7 @@ export class StdioMcpClient implements McpClient {
     }
 
     const filesystemInvocation = inspectFilesystemInvocation(this.config);
-    const commandLabel = connectorCommandLabel(this.config.command);
-
-    logger.info("Connecting to stdio MCP", {
-      package_id: this.packageId,
-      command: commandLabel,
-      command_kind: filesystemInvocation.commandKind,
-      configured_argument_count: this.config.args?.length ?? 0,
-      filesystem_identity: filesystemInvocation.status,
-      filesystem_package: filesystemInvocation.status === "recognized"
-        ? STOCK_FILESYSTEM_PACKAGE
-        : undefined,
-      workspace: workspacePath ? 'set' : 'unset',
-      // Boolean only — never log the raw roots value (carries account/mount names).
-      allowed_symlink_roots: rebelRootsTrimmed ? 'set' : 'unset',
-    });
+    let commandLabel = "configured executable";
 
     logger.debug("stdio subprocess workspace env (debug only)", {
       package_id: this.packageId,
@@ -747,6 +747,7 @@ export class StdioMcpClient implements McpClient {
 
     // Reset per-call diagnostics so a failure reflects only THIS attempt.
     this.resetConnectDiagnostics();
+    this.windowsLaunchKind = undefined;
 
     try {
       // Create the transport.
@@ -761,14 +762,35 @@ export class StdioMcpClient implements McpClient {
       );
       const command = this.config.command || "echo";
       const spawnEnv = { ...getDefaultEnvironment(), ...mergedEnv };
-      if (hasArgumentsInCommand(command, this.config.args, spawnEnv, this.config.cwd)) {
-        throw new Error(ARGUMENTS_IN_COMMAND_MESSAGE);
+      const launch = windowsLaunch(command, spawnArgs, spawnEnv, this.config.cwd);
+      if (launch.kind !== "as_configured") this.windowsLaunchKind = launch.kind;
+      commandLabel = this.windowsLaunchKind ? WINDOWS_COMMAND_LINE_LABEL : connectorProgramLabel(launch.command);
+      logger.info("Connecting to stdio MCP", {
+        package_id: this.packageId,
+        command: commandLabel,
+        command_kind: filesystemInvocation.commandKind,
+        configured_argument_count: this.config.args?.length ?? 0,
+        filesystem_identity: filesystemInvocation.status,
+        filesystem_package: filesystemInvocation.status === "recognized"
+          ? STOCK_FILESYSTEM_PACKAGE
+          : undefined,
+        workspace: workspacePath ? "set" : "unset",
+        allowed_symlink_roots: rebelRootsTrimmed ? "set" : "unset",
+        windows_launch: this.windowsLaunchKind,
+      });
+
+      let transportEnv = mergedEnv;
+      if (launch.kind === "command_line") {
+        // Uppercase spellings win Windows' case-insensitive env collisions.
+        transportEnv = { ...mergedEnv, COMSPEC: launch.command, [launch.envName]: launch.envValue };
+      } else if (launch.kind === "split_command") {
+        transportEnv = windowsSplitEnvironment(spawnEnv);
       }
       this.fileInputBases = effectiveInputBases({ ...this.config, env: mergedEnv });
       this.transport = new StdioClientTransport({
-        command,
-        args: spawnArgs,
-        env: mergedEnv,
+        command: launch.command,
+        args: launch.args,
+        env: transportEnv,
         cwd: this.config.cwd,
         stderr: "pipe",
       });
@@ -806,7 +828,10 @@ export class StdioMcpClient implements McpClient {
       });
     } catch (error) {
       const rawErrorMessage = error instanceof Error ? error.message : String(error);
-      const errorMessage = this.redactFilesystemRoots(rawErrorMessage) ?? "Unknown connection error";
+      const refusal = error instanceof WindowsLaunchRefusal ? error : undefined;
+      const batchLineBreak = process.platform === "win32" && isLineBreakRefusal(rawErrorMessage);
+      const refusalMessage = refusal?.message ?? (batchLineBreak ? LINE_BREAK_MESSAGE : undefined);
+      const errorMessage = refusal?.message ?? this.redactConnectDiagnostic(rawErrorMessage) ?? "Unknown connection error";
 
       // Per-call diagnostics (B1): give the next investigator enough to tell a
       // fresh-child death (stderr present, spawn observed) from a reused/closed
@@ -814,11 +839,13 @@ export class StdioMcpClient implements McpClient {
       const stderrTail = this.getStderrTail();
       const childExitObserved = this.childClosedThisCall;
       const spawnObserved = this.spawnObservedThisCall;
-      const spawnErrorMessage = this.redactFilesystemRoots(this.spawnErrorMessage);
+      const spawnErrorMessage = this.redactConnectDiagnostic(this.spawnErrorMessage);
 
       logger.error("Failed to connect to stdio MCP", {
         package_id: this.packageId,
         command: commandLabel,
+        windows_launch: this.windowsLaunchKind,
+        windows_refusal: refusal?.kind ?? (batchLineBreak ? "line_break" : undefined),
         command_kind: filesystemInvocation.commandKind,
         configured_argument_count: this.config.args?.length ?? 0,
         filesystem_identity: filesystemInvocation.status,
@@ -837,9 +864,9 @@ export class StdioMcpClient implements McpClient {
       let diagnosticMessage = `Failed to connect to MCP server '${this.packageId}'.\n`;
       
       // Check common issues
-      if (isLineBreakRefusal(errorMessage)) {
-        diagnosticMessage += `\n❌ ${LINE_BREAK_MESSAGE}`;
-      } else if (errorMessage.includes("ENOENT") || errorMessage.includes("not found")) {
+      if (refusalMessage) {
+        diagnosticMessage += `\n❌ ${refusalMessage}`;
+      } else if (rawErrorMessage.includes("ENOENT") || rawErrorMessage.includes("not found")) {
         diagnosticMessage += `\n❌ Command not found: '${commandLabel}'`;
         diagnosticMessage += `\nPossible fixes:`;
         diagnosticMessage += `\n  1. Install or repair the configured MCP server`;
@@ -849,12 +876,12 @@ export class StdioMcpClient implements McpClient {
             filesystemInvocation.commandKind === "npx") {
           diagnosticMessage += `\n  4. Try installing the package: npm install -g ${STOCK_FILESYSTEM_PACKAGE}`;
         }
-      } else if (errorMessage.includes("EACCES") || errorMessage.includes("permission")) {
+      } else if (rawErrorMessage.includes("EACCES") || rawErrorMessage.includes("permission")) {
         diagnosticMessage += `\n❌ Permission denied for command: '${commandLabel}'`;
         diagnosticMessage += `\nPossible fixes:`;
         diagnosticMessage += `\n  1. Check the configured executable's file permissions`;
         diagnosticMessage += `\n  2. Ensure you have execute permissions`;
-      } else if (errorMessage.includes("spawn")) {
+      } else if (rawErrorMessage.includes("spawn")) {
         diagnosticMessage += `\n❌ Failed to spawn process`;
         diagnosticMessage += `\nCommand: ${commandLabel}`;
         diagnosticMessage += `\nCommand type: ${filesystemInvocation.commandKind}`;
@@ -872,9 +899,10 @@ export class StdioMcpClient implements McpClient {
         
         if (missingEnvVars.length > 0) {
           diagnosticMessage += `\n\n⚠️ Empty environment variables detected:`;
-          missingEnvVars.forEach(key => {
-            diagnosticMessage += `\n  - ${key}: Not set or empty`;
-          });
+          for (const key of missingEnvVars) {
+            const label = this.windowsLaunchKind ? this.redactConnectDiagnostic(key) : key;
+            diagnosticMessage += `\n  - ${label}: Not set or empty`;
+          }
         }
       }
       
@@ -897,7 +925,21 @@ export class StdioMcpClient implements McpClient {
 
       const enhancedError = new Error(diagnosticMessage);
       enhancedError.name = "MCPConnectionError";
-      (enhancedError as any).originalError = error;
+      if (this.windowsLaunchKind) {
+        // Preserve the classification inputs without attaching SDK error data,
+        // process arguments, or a stack that may contain the raw command.
+        const originalError = new Error(errorMessage);
+        if (error instanceof Error) {
+          originalError.name = redactConnectorSecrets(error.name, this.config, true);
+        }
+        const code = (error as { code?: unknown } | null)?.code;
+        (enhancedError as any).originalError = Object.assign(originalError, {
+          code: typeof code === "string" ? redactConnectorSecrets(code, this.config, true)
+            : typeof code === "number" ? code : undefined,
+        });
+      } else {
+        (enhancedError as any).originalError = error;
+      }
       (enhancedError as any).packageId = this.packageId;
       // Structured diagnostics for any consumer that reads error.data rather
       // than parsing the message string.

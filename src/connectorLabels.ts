@@ -5,14 +5,23 @@
  * headers, so only the parts that cannot hold one are shown.
  */
 import type { PackageConfig } from "./types.js";
+import { mayBeWindowsCommandLine } from "./clients/windowsCommand.js";
+
+export const WINDOWS_COMMAND_LINE_LABEL = "configured command line";
 
 export function commandBasename(command: string): string {
   return command.split(/[\\/]/).pop() ?? "";
 }
 
+export function connectorProgramLabel(command: string | undefined): string {
+  const program = process.platform === "win32" ? command?.trim().replace(/^"([^"]+)"$/, "$1") : command;
+  return commandBasename(program || "echo") || "configured executable";
+}
+
 /** A local connector's program name only: no directory, no arguments. */
-export function connectorCommandLabel(command: string | undefined): string {
-  return commandBasename(command || "echo") || "configured executable";
+export function connectorCommandLabel(command: string | undefined, cwd?: string, env?: NodeJS.ProcessEnv): string {
+  if (command && mayBeWindowsCommandLine(command, cwd, env)) return WINDOWS_COMMAND_LINE_LABEL;
+  return connectorProgramLabel(command);
 }
 
 /** A connector address's scheme, host and port only. */
@@ -86,17 +95,19 @@ function declaredSecrets(config: PackageConfig): string[] {
   return secrets.filter((value) => value.length >= MIN_DECLARED_SECRET_LENGTH);
 }
 
-function secretCandidates(config: PackageConfig): string[] {
+function secretCandidates(config: PackageConfig, commandLine: boolean): string[] {
   const values = [
     ...(config.base_url ? urlCandidates(config.base_url) : []),
-    ...(config.command ? withPieces(config.command) : []),
+    ...(config.command ? [
+      ...withPieces(config.command),
+      ...(commandLine ? config.command.split(/[|<>()^%!]+/).flatMap(withPieces) : []),
+    ] : []),
     ...(config.args ?? []).flatMap(withPieces),
     ...Object.values(config.env ?? {}).flatMap(withPieces),
     ...Object.values(config.extra_headers ?? {}).flatMap(withPieces),
   ].filter((value) => value.length >= MIN_SECRET_LENGTH);
-  // The connector's id, name and program name say which connector failed; a value they contain is
-  // not secret.
-  const program = config.command ? connectorCommandLabel(config.command) : "";
+  // A routed command has no safe program label to exempt.
+  const program = !commandLine && config.command ? connectorProgramLabel(config.command) : "";
   return [...values, ...declaredSecrets(config)].filter(
     (value) => !config.id.includes(value) && !config.name.includes(value) && !program.includes(value),
   );
@@ -108,41 +119,61 @@ function secretCandidates(config: PackageConfig): string[] {
  * directory, argument, environment value or header value becomes "[redacted]". Connector ids and
  * names are not secrets, so the text still says which connector failed.
  */
-export function redactConnectorSecrets(text: string, configs: PackageConfig | readonly PackageConfig[]): string {
+export function redactConnectorSecrets(
+  text: string,
+  configs: PackageConfig | readonly PackageConfig[],
+  routedWindowsLaunch = false,
+): string {
   const list = Array.isArray(configs) ? configs : [configs as PackageConfig];
-  let result = text;
-  const replace = (value: string | undefined, label: string) => {
-    if (value && value !== label) result = result.split(value).join(label);
+  return createConnectorRedactor(list, routedWindowsLaunch)(text);
+}
+
+function createConnectorRedactor(configs: readonly PackageConfig[], routedWindowsLaunch = false) {
+  const replacements: Array<[value: string, label: string]> = [];
+  const addReplacement = (value: string, label: string) => {
+    if (value && value !== label) replacements.push([value, label]);
   };
 
   // Whole values first, so a full address or command keeps a readable label.
-  for (const config of list) {
+  const secrets = new Set<string>();
+  for (const config of configs) {
     if (config.base_url) {
       const label = connectorUrlLabel(config.base_url);
-      replace(config.base_url, label);
+      addReplacement(config.base_url, label);
       try {
-        replace(new URL(config.base_url).href, label);
+        addReplacement(new URL(config.base_url).href, label);
       } catch {
         // Not a URL: its pieces are removed below.
       }
     }
-    if (config.command) replace(config.command, connectorCommandLabel(config.command));
+    const commandLine = routedWindowsLaunch ||
+      Boolean(config.command && mayBeWindowsCommandLine(config.command, config.cwd, config.env));
+    if (config.command && config.command !== config.id && config.command !== config.name) {
+      addReplacement(config.command, commandLine ? WINDOWS_COMMAND_LINE_LABEL : connectorProgramLabel(config.command));
+    }
+    for (const secret of secretCandidates(config, commandLine)) secrets.add(secret);
   }
 
   // Longest first, so a value that contains another is removed whole.
-  const secrets = [...new Set(list.flatMap(secretCandidates))].sort((a, b) => b.length - a.length);
-  for (const secret of secrets) replace(secret, REDACTED);
-  return result;
+  for (const secret of [...secrets].sort((a, b) => b.length - a.length)) addReplacement(secret, REDACTED);
+  return (text: string) => {
+    let result = text;
+    for (const [value, label] of replacements) result = result.split(value).join(label);
+    return result;
+  };
 }
 
 /** Applies redactConnectorSecrets to every string in an error's message and data. */
 export function redactConnectorSecretsDeep<T>(value: T, configs: readonly PackageConfig[]): T {
-  if (typeof value === "string") return redactConnectorSecrets(value, configs) as T;
-  if (Array.isArray(value)) return value.map((item) => redactConnectorSecretsDeep(item, configs)) as T;
-  if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [key, redactConnectorSecretsDeep(item, configs)]),
-    ) as T;
-  }
-  return value;
+  // One lookup per connector for the entire diagnostic, and none when it has no strings.
+  let redact: ((text: string) => string) | undefined;
+  const visit = <Item>(item: Item): Item => {
+    if (typeof item === "string") return (redact ??= createConnectorRedactor(configs))(item) as Item;
+    if (Array.isArray(item)) return item.map(visit) as Item;
+    if (item && typeof item === "object" && Object.getPrototypeOf(item) === Object.prototype) {
+      return Object.fromEntries(Object.entries(item).map(([key, entry]) => [key, visit(entry)])) as Item;
+    }
+    return item;
+  };
+  return visit(value);
 }

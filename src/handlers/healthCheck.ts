@@ -61,6 +61,7 @@ export async function handleHealthCheckAll(
   const results = await mapWithConcurrencyLimit(
     packages,
     async (pkg: PackageConfig) => {
+      const commandLabel = () => connectorCommandLabel(pkg.command, pkg.cwd, pkg.env);
       try {
         const healthResult = typeof registry.healthCheckWithClient === "function"
           ? await registry.healthCheckWithClient(pkg.id)
@@ -101,7 +102,7 @@ export async function handleHealthCheckAll(
           if (health === "unavailable") {
             result.suggested_actions = [];
             if (pkg.transport === "stdio") {
-              result.suggested_actions.push(`Check if '${connectorCommandLabel(pkg.command)}' is installed`);
+              result.suggested_actions.push(`Check if '${commandLabel()}' is installed`);
             } else if (pkg.transport === "http") {
               result.suggested_actions.push(`Check network connectivity to ${connectorUrlLabel(pkg.base_url)}`);
               if (requiresAuth && !isAuthenticated) {
@@ -130,7 +131,7 @@ export async function handleHealthCheckAll(
             result.base_url = connectorUrlLabel(pkg.base_url);
           }
           if (pkg.transport === "stdio") {
-            result.command = connectorCommandLabel(pkg.command);
+            result.command = commandLabel();
             result.arg_count = pkg.args?.length ?? 0;
           }
         }
@@ -152,9 +153,9 @@ export async function handleHealthCheckAll(
         };
         
         if (errorMessage.includes("ENOENT") || errorMessage.includes("not found")) {
-          diagnostic.suggested_actions.push(`Install the MCP server: ${connectorCommandLabel(pkg.command)}`);
+          diagnostic.suggested_actions.push(`Install the MCP server: ${commandLabel()}`);
         } else if (errorMessage.includes("EACCES") || errorMessage.includes("permission")) {
-          diagnostic.suggested_actions.push(`Check file permissions for: ${connectorCommandLabel(pkg.command)}`);
+          diagnostic.suggested_actions.push(`Check file permissions for: ${commandLabel()}`);
         } else if (isAuthLikeError(error)) {
           diagnostic.suggested_actions.push(`Check authentication credentials`);
         }

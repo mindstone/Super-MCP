@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import { win32 as windowsPath } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Catalog } from "../src/catalog.js";
 import { HttpMcpClient } from "../src/clients/httpClient.js";
@@ -172,5 +174,43 @@ describe("a failed connector's error text carries no secret from its address or 
     expect(redacted.message).toBe("Tool failed at https://mcp.example.test:8443");
     expect(redacted.data.original_error).toBe("spawn keyed-server ENOENT");
     expect(redacted.data.duration_ms).toBe(12);
+  });
+
+  it("looks up a Windows command line once per connector when redacting nested diagnostics", () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    const cwd = "C:\\fixture\\connectors";
+    const bin = "C:\\fixture\\bin";
+    const command = `probe ${KEY}`;
+    const config = { ...stdioPackage, command, cwd, env: { PATH: bin, PATHEXT: ".EXE;.CMD" } };
+    const stat = vi.spyOn(fs, "statSync");
+
+    expect(redactConnectorSecretsDeep({ message: command, data: [KEY, { detail: KEY }] }, [config])).toEqual({
+      message: "configured command line",
+      data: ["[redacted]", { detail: "[redacted]" }],
+    });
+    const pathProbe = windowsPath.join(bin, `${command}.exe`);
+    expect(stat.mock.calls.filter(([file]) => file === pathProbe)).toHaveLength(1);
+  });
+
+  it("labels a Windows command with the connector's working directory in a registry error", async () => {
+    vi.spyOn(process, "platform", "get").mockReturnValue("win32");
+    const command = `./connector ${KEY}.exe`;
+    const config = { ...stdioPackage, command, cwd: "C:\\fixture\\connectors" };
+    const hostProgram = windowsPath.resolve(process.cwd(), command);
+    const stat = fs.statSync;
+    const file = stat(import.meta.filename);
+    vi.spyOn(fs, "statSync").mockImplementation((...args: Parameters<typeof stat>) =>
+      args[0] === hostProgram ? file : stat(...args));
+    vi.spyOn(StdioMcpClient.prototype, "connect").mockRejectedValue(new Error("spawn failed"));
+    vi.spyOn(StdioMcpClient.prototype, "close").mockResolvedValue(undefined);
+
+    const registry = new PackageRegistry({ packages: [config] });
+    try {
+      await expect(registry.getClient(config.id)).rejects.toMatchObject({
+        message: expect.stringContaining("Command: configured command line\n"),
+      });
+    } finally {
+      await registry.closeAll();
+    }
   });
 });

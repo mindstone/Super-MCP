@@ -1990,7 +1990,7 @@ export class PackageRegistry {
         enhancedMessage += `Transport: ${config.transport}\n`;
         
         if (config.transport === "stdio") {
-          enhancedMessage += `Command: ${connectorCommandLabel(config.command)}\n`;
+          enhancedMessage += `Command: ${connectorCommandLabel(config.command, config.cwd, config.env)}\n`;
         } else if (config.transport === "http") {
           enhancedMessage += `URL: ${connectorUrlLabel(config.base_url)}\n`;
         }

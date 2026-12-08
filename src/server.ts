@@ -22,7 +22,7 @@ import {
 import { getValidator } from "./validator.js";
 import { getLogger } from "./logging.js";
 import { registerSuperMcpHealthRoute } from "./health.js";
-import { redactConnectorSecrets, redactConnectorSecretsDeep } from "./connectorLabels.js";
+import { redactConnectorSecretsDeep } from "./connectorLabels.js";
 import { ConfigWatcher, handleConfigurationChange, applyConfigurationChange } from "./configWatcher.js";
 import { getSecurityPolicy } from "./security.js";
 import {
@@ -1147,9 +1147,12 @@ Use detail="lite" for lightweight browsing (names + descriptions only), or detai
         });
         const connectorConfigs = registry.getPackages({ safe_only: false });
         if (error instanceof Error) {
-          error.message = redactConnectorSecrets(error.message, connectorConfigs);
           const withData = error as Error & { data?: unknown };
-          if (withData.data !== undefined) withData.data = redactConnectorSecretsDeep(withData.data, connectorConfigs);
+          const { message, data } = redactConnectorSecretsDeep(
+            { message: error.message, data: withData.data }, connectorConfigs,
+          );
+          error.message = message;
+          if (data !== undefined) withData.data = data;
           throw error;
         }
         throw redactConnectorSecretsDeep(error, connectorConfigs);
