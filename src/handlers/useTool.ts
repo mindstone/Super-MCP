@@ -1,4 +1,4 @@
-import { childCallContext, FileReadAdmissionError, type ToolDispatchContext } from '../fileReadProtocol.js';
+import { childCallContext, FileReadAdmissionError, relayConnectorStart, type ToolDispatchContext } from '../fileReadProtocol.js';
 import { risingProgress } from '../clients/requestQueueProgress.js';
 import { setupIncompleteMessage } from "../utils/setupIncompleteMessage.js";
 import { randomUUID } from "crypto";
@@ -1577,7 +1577,8 @@ export async function handleUseTool(...params: Parameters<typeof handleUseToolIm
   const evidence = context?.dispatch?.connectorDispatch ?? { started: false };
   const dispatch = context?.dispatch ?? { kind: 'standalone' };
   // One rising progress sequence for every step of the call, from loading the connector to the call itself.
-  params[4] = { ...context, dispatch: { ...dispatch, connectorDispatch: evidence, ...(dispatch.onprogress ? { onprogress: risingProgress(dispatch.onprogress) } : {}) } };
+  const onprogress = dispatch.onprogress ? risingProgress(dispatch.onprogress) : undefined;
+  params[4] = { ...context, dispatch: { ...dispatch, connectorDispatch: relayConnectorStart(evidence, onprogress), ...(onprogress ? { onprogress } : {}) } };
   const result = await handleUseToolImpl(...params);
   if (result.isError === true && !evidence.started) {
     result._meta = { ...result._meta, superMcp: { ...result._meta?.superMcp, neverDispatched: true } };

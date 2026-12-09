@@ -34,7 +34,33 @@ export type OriginExtra = Pick<RequestHandlerExtra<Request, Notification>, 'send
 type ProgressContext = { onprogress?: (progress: Progress & { _meta?: Record<string, unknown> }) => void | Promise<void> };
 
 /** This is request context, never part of model arguments. */
-export interface ConnectorDispatchEvidence { started: boolean }
+export interface ConnectorDispatchEvidence {
+  /** The call was sent on: it may have run, so it is never replayed as never dispatched. */
+  started: boolean;
+  /** Sent to a package home, whose own queue comes next and which says when the connector starts. */
+  startsRemotely?: boolean;
+}
+
+/** Progress `_meta` key telling the caller its call has left every queue and is starting on the connector. A package home advertises it as a capability and sends it to callers whose request carries it. */
+export const CONNECTOR_STARTED_META = 'com.mindstone/connectorStarted';
+
+/**
+ * Tells the caller once, on the call's own progress channel, when the connector call starts, so the
+ * caller can charge the call's time from then rather than from when it was sent (queueing is free).
+ */
+export function relayConnectorStart(evidence: ConnectorDispatchEvidence, onprogress: ProgressContext['onprogress']): ConnectorDispatchEvidence {
+  return {
+    get started() { return evidence.started; },
+    set started(value: boolean) {
+      const first = value && !evidence.started;
+      evidence.started = value;
+      if (!first || !onprogress || this.startsRemotely) return;
+      void Promise.resolve(onprogress({ progress: 0, _meta: { [CONNECTOR_STARTED_META]: { version: 1 } } })).catch((error: unknown) => {
+        getLogger().warn({ error_type: error instanceof Error ? error.name : typeof error }, 'Connector start notice forwarding failed');
+      });
+    },
+  };
+}
 export type ToolDispatchContext = ProgressContext & { connectorDispatch?: ConnectorDispatchEvidence } & (
   | { kind: 'standalone'; signal?: AbortSignal; metadata?: Record<string, unknown> }
   | ({ kind: 'origin'; authority: unknown; metadata?: Record<string, unknown> } & OriginExtra));
@@ -89,19 +115,21 @@ export async function relayToolProgress<T>(context: ProgressContext & { signal?:
     else signal.addEventListener('abort', abort, { once: true });
   });
   let accepting = true, forwarding = false, succeeded = false, pending = Promise.resolve();
-  const shared = Symbol(), queued: { key: string | symbol; progress: Progress }[] = [];
+  const shared = Symbol(), startNotice = Symbol(), queued: { key: string | symbol; progress: Progress }[] = [];
   const slots = new Map<string | symbol, (typeof queued)[number]>();
   const terminals = new Map<string | symbol, (typeof queued)[number]>();
   const onprogress = (progress: Progress) => {
     if (!accepting || signal.aborted) return;
     clearTimeout(timer); timer = setTimeout(expire, timeout);
-    const stream = (progress as Progress & { _meta?: Record<string, unknown> })._meta?.['com.mindstone/stream'] as { ref?: unknown; state?: unknown } | undefined;
-    const ref = typeof stream?.ref === 'string' ? stream.ref : shared;
+    const meta = (progress as Progress & { _meta?: Record<string, unknown> })._meta;
+    const stream = meta?.['com.mindstone/stream'] as { ref?: unknown; state?: unknown } | undefined;
+    const ref = typeof stream?.ref === 'string' ? stream.ref : meta?.[CONNECTOR_STARTED_META] ? startNotice : shared;
     // Delivery markers only; validation belongs to the receiver. Bound terminal
     // slots separately, keeping the latest per ref and routing overflow to shared.
+    // The one-time start notice has its own slot, so later progress never replaces it.
     const terminal = stream?.state === 'complete' || stream?.state === 'incomplete';
     const bucket = terminal && (terminals.has(ref) || terminals.size < 256) ? terminals : slots;
-    const key = bucket === terminals || (!terminal && (slots.has(ref) || slots.size < 15)) ? ref : shared;
+    const key = bucket === terminals || (!terminal && (ref === startNotice || slots.has(ref) || slots.size < 15)) ? ref : shared;
     const slot = bucket.get(key);
     if (slot) { slot.progress = progress; queued.splice(queued.indexOf(slot), 1); queued.push(slot); }
     else { const next = { key, progress }; bucket.set(key, next); queued.push(next); }

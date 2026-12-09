@@ -1,5 +1,5 @@
 import { expandReadInputs, getReadInputs } from '../fileReadInputs.js';
-import { assertDispatchActive, authorizeReads, childCallContext, DECLARED_FORWARDING, hasReadAuthority, matchesFileVersion, relayToolProgress, standaloneDispatch, type ChildToolCallContext, type ToolDispatchContext } from '../fileReadProtocol.js';
+import { assertDispatchActive, authorizeReads, childCallContext, CONNECTOR_STARTED_META, DECLARED_FORWARDING, hasReadAuthority, matchesFileVersion, relayToolProgress, standaloneDispatch, type ChildToolCallContext, type ToolDispatchContext } from '../fileReadProtocol.js';
 import { effectiveInputBases } from '../fileReadPreflight.js';
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { DEFAULT_REQUEST_TIMEOUT_MSEC } from "@modelcontextprotocol/sdk/shared/protocol.js";
@@ -157,9 +157,13 @@ export class PackageHomeClient implements McpClient {
     assertDispatchActive(context);
     // No replay after dispatch, even if the response is lost.
     const result = await this.request(() => relayToolProgress(context, timeout, options => {
-      if (context.connectorDispatch) context.connectorDispatch.started = true;
+      const tellsStart = context.connectorDispatch !== undefined && this.client.getServerCapabilities()?.experimental?.[CONNECTOR_STARTED_META] !== undefined;
+      if (context.connectorDispatch) {
+        context.connectorDispatch.startsRemotely = tellsStart;
+        context.connectorDispatch.started = true;
+      }
       return this.client.callTool({ name, arguments: args as Record<string, unknown>,
-        _meta: { "rebel/returnFiles": { version: 1 }, ...(files.length ? { "rebel/forwardedFiles": files } : {}) },
+        _meta: { "rebel/returnFiles": { version: 1 }, ...(tellsStart ? { [CONNECTOR_STARTED_META]: { version: 1 } } : {}), ...(files.length ? { "rebel/forwardedFiles": files } : {}) },
       }, undefined, {
         // Stop reaches the home, so a call still queued there is never sent.
         timeout, ...options,

@@ -1,6 +1,6 @@
 import { expandReadInputs, getReadInputs } from './fileReadInputs.js';
 import { effectiveInputBases } from './fileReadPreflight.js';
-import { assertDispatchActive, captureToolDispatch, childCallContext, DECLARED_FORWARDING, FileReadAdmissionError, type ChildToolCallContext, type OriginExtra } from './fileReadProtocol.js';
+import { assertDispatchActive, captureToolDispatch, childCallContext, CONNECTOR_STARTED_META, DECLARED_FORWARDING, FileReadAdmissionError, relayConnectorStart, type ChildToolCallContext, type OriginExtra } from './fileReadProtocol.js';
 import { risingProgress } from './clients/requestQueueProgress.js';
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, ListResourcesRequestSchema, ReadResourceRequestSchema, McpError, ErrorCode } from "@modelcontextprotocol/sdk/types.js";
@@ -16,7 +16,7 @@ import { getLogger } from "./logging.js";
 
 export function createPackageServer(registry: PackageRegistry, packageId: string, workspacePath = getWorkspacePath()): Server {
   const server = new Server({ name: "super-mcp-package", version: "1.0.0" }, { capabilities: { tools: {}, resources: {}, experimental: {
-    [HOME_MARKER_GUARD]: { version: 1 }, ...(registry.getPackage(packageId)?.transport === 'stdio' ? { [DECLARED_FORWARDING]: { version: 1 } } : {}),
+    [HOME_MARKER_GUARD]: { version: 1 }, [CONNECTOR_STARTED_META]: { version: 1 }, ...(registry.getPackage(packageId)?.transport === 'stdio' ? { [DECLARED_FORWARDING]: { version: 1 } } : {}),
   } } });
   const allowed = (name: string) => {
     const policy = getSecurityPolicy();
@@ -51,7 +51,10 @@ export function createPackageServer(registry: PackageRegistry, packageId: string
   // one rising sequence keeps their progress numbers in order.
   const capture = (authority: unknown, metadata: Record<string, unknown> | undefined, extra: OriginExtra) => {
     const captured = captureToolDispatch(authority, metadata, extra);
-    return captured.onprogress ? { ...captured, onprogress: risingProgress(captured.onprogress) } : captured;
+    if (!captured.onprogress) return captured;
+    const onprogress = risingProgress(captured.onprogress);
+    // A sender that asks is told when the connector starts: it can't see this home's queue.
+    return { ...captured, onprogress, ...(metadata?.[CONNECTOR_STARTED_META] ? { connectorDispatch: relayConnectorStart({ started: false }, onprogress) } : {}) };
   };
   const tools = async (waiting?: ChildToolCallContext) => {
     try { return await (await registry.getClient(packageId, false, waiting)).listTools(waiting); }

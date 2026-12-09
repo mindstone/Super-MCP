@@ -45,9 +45,9 @@ const call = (client: Client) => client.callTool({ name: 'write_note', arguments
 describe('package-endpoint marker provenance contract', () => {
   it('the endpoint declares the marker guard', async () => {
     const stdio = (await endpoint()).client.getServerCapabilities()?.experimental;
-    expect(stdio).toEqual({ 'rebel/homeMarkerGuard': { version: 1 }, 'files/forwardedInputs': { version: 1 } });
+    expect(stdio).toEqual({ 'com.mindstone/connectorStarted': { version: 1 }, 'rebel/homeMarkerGuard': { version: 1 }, 'files/forwardedInputs': { version: 1 } });
     const remote = (await endpoint({ url: 'https://notes.example.test/mcp' })).client.getServerCapabilities()?.experimental;
-    expect(remote).toEqual({ 'rebel/homeMarkerGuard': { version: 1 } });
+    expect(remote).toEqual({ 'com.mindstone/connectorStarted': { version: 1 }, 'rebel/homeMarkerGuard': { version: 1 } });
   });
 
   it('carries a real closed-registry refusal through the client without reaching the connector', async () => {

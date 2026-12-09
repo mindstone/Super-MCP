@@ -11,7 +11,7 @@ import { StdioMcpClient } from '../src/clients/stdioClient.js';
 import { HttpMcpClient } from '../src/clients/httpClient.js';
 import { createPackageServer } from '../src/packageEndpoint.js';
 import { CONNECTOR_WAIT_META } from '../src/clients/requestQueueProgress.js';
-import { captureToolDispatch, type ToolDispatchContext } from '../src/fileReadProtocol.js';
+import { captureToolDispatch, CONNECTOR_STARTED_META, type ToolDispatchContext } from '../src/fileReadProtocol.js';
 import { preflightLocalTool } from '../src/fileReadPreflight.js';
 import { handleUseTool } from '../src/handlers/useTool.js';
 import { Catalog } from '../src/catalog.js';
@@ -290,6 +290,71 @@ describe.each(['stdio', 'http'] as const)('%s connector: a queued use_tool call 
     await queued;
     expect(fixture.sent).not.toContain('queued-write');
   });
+
+  it('tells each caller once, on its own progress channel, when its call starts, and never tells a withdrawn one', async () => {
+    const fixture = await busyConnector(transport);
+    const catalog = new Catalog(fixture.registry);
+    catalog.commitReady('acme', [tool], catalog.getConfigurationGeneration());
+    vi.spyOn(catalog, 'ensurePackageLoaded').mockResolvedValue(undefined);
+    const startNotices = new Map<string, number>();
+    const useTool = (label: string, signal = new AbortController().signal) => handleUseTool(
+      { package_id: 'acme', tool_id: 'write', args: { label } }, fixture.registry, catalog, new Validator(),
+      { dispatch: captureToolDispatch(undefined, { progressToken: label }, { sendRequest: vi.fn(), signal,
+        sendNotification: vi.fn(async (notification: { params?: { _meta?: Record<string, unknown> } }) => {
+          if (notification.params?._meta?.[CONNECTOR_STARTED_META]) startNotices.set(label, (startNotices.get(label) ?? 0) + 1);
+        }) }) });
+    const running = await fillSlots(fixture, label => useTool(label).catch(error => error));
+    const stop = new AbortController();
+    const withdrawn = useTool('queued-write', stop.signal).catch(error => error);
+    await waitingInQueue(fixture);
+    await vi.waitFor(() => expect(startNotices.size).toBe(running.length));
+    stop.abort();
+    fixture.release();
+    await Promise.all(running);
+    await withdrawn;
+    expect([...startNotices.values()].every(count => count === 1)).toBe(true);
+    expect(startNotices.has('queued-write')).toBe(false);
+    expect(fixture.sent).not.toContain('queued-write');
+  });
+});
+
+describe.each(['stdio', 'http'] as const)('%s connector behind its package home: a queued use_tool call', transport => {
+  it.each([true, false])('is told it started once the home takes it off its queue, not when it was sent there (home tells: %s)', async tells => {
+    const fixture = await busyConnector(transport);
+    fixture.internals.requestQueue.concurrency = 1;
+    const entry = packageHome(fixture.registry);
+    if (!tells) { // A home from before the notice: it never says, so the send itself counts as the start.
+      const capabilities = Client.prototype.getServerCapabilities;
+      vi.spyOn(Client.prototype, 'getServerCapabilities').mockImplementation(function (this: Client) {
+        const found = capabilities.call(this);
+        return found && { ...found, experimental: { ...found.experimental, [CONNECTOR_STARTED_META]: undefined as never } };
+      });
+    }
+    const catalog = new Catalog(entry);
+    catalog.commitReady('acme', [tool], catalog.getConfigurationGeneration());
+    vi.spyOn(catalog, 'ensurePackageLoaded').mockResolvedValue(undefined);
+    const started: string[] = [], evidence = new Map<string, { started: boolean }>();
+    const useTool = (label: string) => {
+      evidence.set(label, { started: false });
+      return handleUseTool({ package_id: 'acme', tool_id: 'write', args: { label } }, entry, catalog, new Validator(),
+        { dispatch: { ...captureToolDispatch(undefined, { progressToken: label }, { sendRequest: vi.fn(), signal: new AbortController().signal,
+          sendNotification: vi.fn(async (notification: { params?: { _meta?: Record<string, unknown> } }) => {
+            if (notification.params?._meta?.[CONNECTOR_STARTED_META]) started.push(label);
+          }) }), connectorDispatch: evidence.get(label)! } });
+    };
+    const running = useTool('running-first');
+    await vi.waitFor(() => expect(started).toEqual(['running-first']));
+    const queued = useTool('queued');
+    await waitingInQueue(fixture);
+    // Sent to the home, so never replayable as undispatched, but not started while the home's queue holds it.
+    expect(evidence.get('queued')).toMatchObject({ started: true });
+    await fixture.progress.get('running-first')!();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(started).toEqual(tells ? ['running-first'] : ['running-first', 'queued']);
+    fixture.release();
+    await Promise.all([running, queued]);
+    expect(started).toEqual(['running-first', 'queued']);
+  });
 });
 
 describe.each(['stdio', 'http'] as const)('%s connector, looked up as a real call looks it up', transport => {
@@ -519,7 +584,9 @@ describe.each(['stdio', 'http'] as const)('%s connector closed and opened again 
     await first;
     expect(await second).not.toMatchObject({ isError: true });
     expect(later()).toEqual(['second']);
-    expect(phase(seen.at(-1)!)).toBe('admitted');
+    expect(phase(seen.filter(phase).at(-1)!)).toBe('admitted');
+    // The last notice says the call has started on the connector.
+    expect(seen.at(-1)?._meta?.[CONNECTOR_STARTED_META]).toEqual({ version: 1 });
     rises(seen);
   });
 
