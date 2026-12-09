@@ -148,6 +148,49 @@ describe('PackageRegistry idle reaping', () => {
     registry.stopIdleReaper();
   });
 
+  it('keeps stateful cloud adapters and reaps stateless ones after discovery and at idle', async () => {
+    const registry = new PackageRegistry({
+      mcpServers: {
+        stateful: { command: 'node', cloudRuntime: { runOn: 'cloud' } },
+        stateless: { command: 'node', cloudRuntime: { runOn: 'cloud' } },
+      },
+    });
+    const stateful = createMockClient({ holdsLiveState: () => true });
+    const stateless = createMockClient();
+    for (const [id, client] of [['stateful', stateful], ['stateless', stateless]] as const) {
+      (registry as any).clients.set(id, client);
+      (registry as any).discoveryOnlyClients.add(id);
+      await registry.releaseAfterDiscovery(id);
+    }
+    expect(stateless.close).toHaveBeenCalledOnce();
+    (registry as any).lastActivity.set('stateful', Date.now() - 400_000);
+    registry.startIdleReaper();
+    vi.advanceTimersByTime(60_000);
+    registry.stopIdleReaper();
+    expect(stateful.close).not.toHaveBeenCalled();
+  });
+
+  it('admits a cloud placement only through its home on desktop, or on its cloud host', () => {
+    const mcpServers = {
+      remote: { command: 'node', cloudRuntime: { runOn: 'cloud' as const } },
+      blocked: { command: 'node', cloudRuntime: { runOn: 'cloud' as const }, cloudLaunchBlocked: true },
+      legacy: { command: 'node', cloudRuntime: {} },
+    };
+    try {
+      vi.stubEnv('REBEL_SURFACE', 'desktop');
+      const desktop = new PackageRegistry({ mcpServers });
+      expect(desktop.setupBlockReason('remote')).toBe('cloud_reprovision_required');
+      expect(desktop.setupBlockReason('legacy')).toBeUndefined();
+      const home = new PackageRegistry({ mcpServers, packageHomes: { remote: { url: 'https://cloud.example.test/api/mcp/home/remote' } } });
+      expect(home.setupBlockReason('remote')).toBeUndefined();
+      expect(home.isPackageHomed('remote')).toBe(true);
+      vi.stubEnv('REBEL_SURFACE', 'cloud');
+      const cloud = new PackageRegistry({ mcpServers });
+      expect(cloud.setupBlockReason('remote')).toBeUndefined();
+      expect(cloud.setupBlockReason('blocked')).toBe('cloud_reprovision_required');
+    } finally { vi.unstubAllEnvs(); }
+  });
+
   it('does NOT reap clients with queued requests (size > 0, pending === 0)', () => {
     // hasPendingRequests checks both pending > 0 || size > 0
     // Simulating the "queued but not running" case means hasPendingRequests returns true

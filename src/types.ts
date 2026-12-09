@@ -26,6 +26,8 @@ export function getToolTimeout(config: Pick<PackageConfig, 'timeout'>): number {
 }
 
 export interface StandardServerConfig {
+  cloudRuntime?: { runOn?: 'cloud' };
+  cloudLaunchBlocked?: boolean;
   command?: string;
   args?: string[];
   env?: Record<string, string>;
@@ -93,6 +95,8 @@ export interface ExtendedServerConfig extends StandardServerConfig {
 }
 
 export interface PackageConfig {
+  cloudPlacement?: true;
+  cloudLaunchBlocked?: true;
   id: string;
   name: string;
   description?: string;

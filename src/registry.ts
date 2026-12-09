@@ -884,6 +884,10 @@ export class PackageRegistry {
           oauthClientSecret: extConfig.oauthClientSecret,
           catalogId: extConfig.catalogId,
           setupStatus: extConfig.setupStatus,
+          ...(extConfig.cloudRuntime?.runOn === "cloud" && {
+            cloudPlacement: true,
+            ...(extConfig.cloudLaunchBlocked === true && { cloudLaunchBlocked: true }),
+          }),
           timeout: extConfig.timeout,
         };
         
@@ -1642,7 +1646,10 @@ export class PackageRegistry {
   }
 
   setupBlockReason(packageId: string): SetupIncompleteReason | undefined {
-    const setupStatus = this.getPackage(packageId)?.setupStatus;
+    const pkg = this.getPackage(packageId);
+    if (pkg?.cloudPlacement && !this.isPackageHomed(packageId) &&
+        (process.env.REBEL_SURFACE !== "cloud" || pkg.cloudLaunchBlocked)) return "cloud_reprovision_required";
+    const setupStatus = pkg?.setupStatus;
     return setupStatus?.state === "blocked" && !this.isPackageHomed(packageId)
       ? setupStatus.reason
       : undefined;
@@ -2722,6 +2729,10 @@ export class PackageRegistry {
       oauthClientSecret: extConfig.oauthClientSecret,
       catalogId: extConfig.catalogId,
       setupStatus: extConfig.setupStatus,
+      ...(extConfig.cloudRuntime?.runOn === "cloud" && {
+        cloudPlacement: true,
+        ...(extConfig.cloudLaunchBlocked === true && { cloudLaunchBlocked: true }),
+      }),
       timeout: extConfig.timeout,
     };
   }
