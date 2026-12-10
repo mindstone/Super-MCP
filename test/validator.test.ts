@@ -359,29 +359,124 @@ describe("use_tool repair tickets", () => {
     );
   });
 
-  it("includes pattern errors in repair_ticket", async () => {
+  it("keeps the existing message and repair ticket for patterns without a description", async () => {
+    const pattern = "^\\d{4}-\\d{2}-\\d{2}$";
     const schema = {
       type: "object",
       properties: {
         date: {
           type: "string",
-          pattern: "^\\d{4}-\\d{2}-\\d{2}$",
+          pattern,
         },
       },
       additionalProperties: false,
     };
 
-    const error = await runValidationFailure({ schema, args: { date: "not-a-date" } });
+    const error = await runValidationFailure({
+      schema, args: { date: "not-a-date" }, packageId: "calendar", toolId: "save_date",
+    });
     const repairTicket = expectRepairTicket(error);
-    expect(repairTicket.pattern_errors).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          field: "date",
-          pattern: "^\\d{4}-\\d{2}-\\d{2}$",
-          got: "not-a-date",
-        }),
-      ]),
+    expect(error.message).toBe(
+      `Argument validation failed for tool 'save_date' in package 'calendar'. Pattern errors: date (must match ${pattern}, got not-a-date).`,
     );
+    expect(repairTicket.pattern_errors).toEqual([{ field: "date", pattern, got: "not-a-date" }]);
+    expect(repairTicket.schema_fragments).toEqual({ date: schema.properties.date });
+  });
+
+  it("bounds pattern descriptions in the message and retains the exact pattern in the repair ticket", async () => {
+    const pattern = "^[A-Z]+$";
+    const description = `Use uppercase letters. ${"Example. ".repeat(600)}End of description.`;
+    const schema = {
+      type: "object",
+      properties: {
+        entry: {
+          type: "object",
+          properties: { code: { type: "string", pattern, description } },
+        },
+      },
+    };
+
+    const error = await runValidationFailure({ schema, args: { entry: { code: "lowercase" } } });
+    const repairTicket = expectRepairTicket(error);
+    expect(error.message).toContain('Pattern errors: entry.code (got "lowercase"). Use uppercase letters.');
+    expect(error.message).toMatch(/…$/);
+    expect(error.message).not.toContain("End of description.");
+    expect(error.message).not.toContain(pattern);
+    expect(repairTicket.pattern_errors).toEqual([{ field: "entry.code", pattern, got: "lowercase" }]);
+    expect(repairTicket.schema_fragments).toEqual({ entry: schema.properties.entry });
+  });
+
+  it("keeps per-field errors ahead of a large schema fragment in a capped host error", async () => {
+    const pattern = "^[A-Z]+$";
+    const schema = {
+      type: "object",
+      properties: {
+        entry: {
+          type: "object",
+          description: "Entry details. ".repeat(200),
+          properties: {
+            code: { type: "string", pattern, description: "Use uppercase letters." },
+            quantity: { type: "integer", minimum: 1 },
+            title: { type: "string", maxLength: 5 },
+          },
+        },
+      },
+    };
+
+    const error = await runValidationFailure({ schema, args: { entry: { code: "bad", quantity: 0, title: "too long" } } });
+    const ticket = expectRepairTicket(error);
+    expect(ticket.schema_fragments).toEqual({ entry: schema.properties.entry });
+    expect(error.message).not.toContain(pattern);
+
+    const modelText = `MCP tool error [code=${error.code}]: ${error.message}\nRepair ticket: ${JSON.stringify(ticket)}`.slice(0, 2000);
+    expect(modelText).toContain(`"pattern_errors":[{"field":"entry.code","pattern":${JSON.stringify(pattern)}`);
+    expect(modelText).toContain('"range_errors":[{"field":"entry.quantity"');
+    expect(modelText).toContain('"length_errors":[{"field":"entry.title"');
+  });
+
+  it("joins two described pattern errors and preserves plain path text", async () => {
+    const schema = {
+      type: "object",
+      properties: {
+        file: { type: "string", pattern: "^/", description: "  Use an absolute\n\tpath.  " },
+        code: { type: "string", pattern: "^[A-Z]+$", description: "Use uppercase letters." },
+      },
+    };
+    const file = String.raw`C:\Library\notes.md`;
+    const error = await runValidationFailure({ schema, args: { file, code: "lowercase" } });
+    expect(error.message).toContain(`Pattern errors: file (got "${file}"). Use an absolute path. code (got "lowercase"). Use uppercase letters.`);
+  });
+
+  it("previews a long value before a described pattern error and keeps the following section readable", async () => {
+    const schema = {
+      type: "object",
+      properties: {
+        code: { type: "string", pattern: "^[A-Z]+$", description: "Use uppercase letters." },
+        title: { type: "string", maxLength: 5 },
+      },
+    };
+    const code = "x".repeat(600);
+    const error = await runValidationFailure({ schema, args: { code, title: "too long" } });
+    expect(error.message.slice(0, 500)).toContain('Use uppercase letters. Length errors: title (maxLength: 5, got too long).');
+    expect(error.message).toContain(`code (got "${code.slice(0, 200)}… (truncated)").`);
+    expect(expectRepairTicket(error).pattern_errors).toEqual([{ field: "code", pattern: "^[A-Z]+$", got: code }]);
+  });
+
+  it("keeps the described entry when duplicate pattern errors are reported", async () => {
+    const pattern = "^[A-Z]+$";
+    const schema = {
+      type: "object",
+      properties: {
+        code: {
+          type: "string",
+          allOf: [{ pattern, description: "Use uppercase letters." }, { pattern }],
+        },
+      },
+    };
+
+    const error = await runValidationFailure({ schema, args: { code: "lowercase" } });
+    expect(expectRepairTicket(error).pattern_errors).toEqual([{ field: "code", pattern, got: "lowercase" }]);
+    expect(error.message).toContain('Pattern errors: code (got "lowercase"). Use uppercase letters.');
   });
 
   it("includes length errors in repair_ticket for maxLength violations", async () => {

@@ -33,19 +33,19 @@ const RECOVERY_GUIDANCE =
   'Use search_tools(query: "...") to find a tool by intent, list_tools(package_id: "...", detail: "lite") to browse tools, or get_tool_details(tool_ids: ["Package__tool"]) to inspect the argument schema.';
 
 /**
- * Cap for the misplaced value echoed back inside the retry instruction. The whole
+ * Cap for text echoed back inside a validation error. The whole
  * message competes for the host's 2000-char error-data budget
  * (superproject src/core/rebelCore/mcpClient.ts MCP_ERROR_DATA_MAX_LEN), which
  * truncates tail-first — so a pathological nested value (a megabyte of text parked
  * under `max_output_chars`) must not be able to push the leading classifier clause
  * or the teaching text out of the budget (reviewer-kimi F4).
  */
-const MAX_ECHOED_VALUE_CHARS = 200;
+export const VALIDATION_PREVIEW_MAX_CHARS = 200;
 
 function echoValue(value: unknown): string {
   const stringified = JSON.stringify(value) ?? String(value);
-  return stringified.length > MAX_ECHOED_VALUE_CHARS
-    ? `${stringified.slice(0, MAX_ECHOED_VALUE_CHARS)}… (truncated)`
+  return stringified.length > VALIDATION_PREVIEW_MAX_CHARS
+    ? `${stringified.slice(0, VALIDATION_PREVIEW_MAX_CHARS)}… (truncated)`
     : stringified;
 }
 

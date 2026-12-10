@@ -214,7 +214,7 @@ const PREVIEW_MAX_CHARS = 2048;
  * The first `max` UTF-16 units of `text`, shortened by one when the cut would
  * leave the high half of a surrogate pair (emoji, astral characters) on its own.
  */
-function previewOf(text: string, max = PREVIEW_MAX_CHARS): string {
+export function previewOf(text: string, max = PREVIEW_MAX_CHARS): string {
   if (text.length <= max) return text;
   const lastKept = text.charCodeAt(max - 1);
   const end = lastKept >= 0xd800 && lastKept <= 0xdbff ? max - 1 : max;

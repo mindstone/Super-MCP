@@ -38,10 +38,11 @@ import {
   materializeOutput,
   extractImageContentBlocks,
   stripImagePayloads,
+  previewOf,
   shortenArgsEcho,
   argsEchoFor,
 } from "./materializeOutput.js";
-import { parseUseToolInput } from "./useToolInput.js";
+import { parseUseToolInput, VALIDATION_PREVIEW_MAX_CHARS } from "./useToolInput.js";
 import { resolveToolTarget } from "../toolTargetResolution.js";
 import {
   formatAmbiguousPackageMessage,
@@ -269,6 +270,8 @@ interface RepairTicket {
 
 // Prose omits submitted const/discriminator values; the serialized ticket retains got.
 const schemaOnlyEnumProse = new WeakSet<object>();
+// The description is presentation metadata. The pattern entry stays machine-readable.
+const patternErrorDescriptions = new WeakMap<object, string>();
 
 /**
  * The -33007 for a tool call the connector failed. Every one carries the tool's catalog annotations, `{}` when it
@@ -1188,10 +1191,23 @@ function summarizeRepairTicket(
 
   const patternErrors = ticket.pattern_errors ?? [];
   if (patternErrors.length > 0) {
-    const details = patternErrors
-      .map((entry) => `${entry.field} (must match ${entry.pattern}, got ${String(entry.got)})`)
-      .join("; ");
-    sections.push(`Pattern errors: ${details}.`);
+    const endsSentence = /[.!?…]$/;
+    let details = "";
+    for (const entry of patternErrors) {
+      if (details) details += endsSentence.test(details) ? " " : "; ";
+      const description = patternErrorDescriptions.get(entry);
+      const got = String(entry.got);
+      if (!description) {
+        details += `${entry.field} (must match ${entry.pattern}, got ${got})`;
+        continue;
+      }
+      const gotPreview = previewOf(got, VALIDATION_PREVIEW_MAX_CHARS);
+      const value = gotPreview.length < got.length ? `${gotPreview}… (truncated)` : gotPreview;
+      const descriptionPreview = previewOf(description, VALIDATION_PREVIEW_MAX_CHARS);
+      const hint = descriptionPreview.length < description.length ? `${descriptionPreview}…` : descriptionPreview;
+      details += `${entry.field} (got "${value}"). ${hint}`;
+    }
+    sections.push(`Pattern errors: ${details}${endsSentence.test(details) ? "" : "."}`);
   }
 
   const lengthErrors = ticket.length_errors ?? [];
@@ -1485,11 +1501,17 @@ function buildRepairTicket(
 
     if (validationError.keyword === "pattern") {
       const field = displayPath(validationError.instancePath);
-      patternErrors.push({
+      const error = {
         field,
         pattern: String(validationError.params?.pattern ?? "unknown"),
         got: validationError.data,
-      });
+      };
+      const schemaDescription = validationError.parentSchema?.description;
+      const description = typeof schemaDescription === "string" ? schemaDescription.replace(/\s+/g, " ").trim() : "";
+      if (description) {
+        patternErrorDescriptions.set(error, description);
+      }
+      patternErrors.push(error);
       failingFields.add(rawField);
       continue;
     }
@@ -1542,6 +1564,10 @@ function buildRepairTicket(
     type_errors: typeErrors,
     enum_violations: enumViolations,
     format_errors: formatErrors,
+    // Hosts can truncate the serialized ticket, so put field errors before schema fragments.
+    ...(rangeErrors.length > 0 ? { range_errors: rangeErrors } : {}),
+    ...(patternErrors.length > 0 ? { pattern_errors: patternErrors } : {}),
+    ...(lengthErrors.length > 0 ? { length_errors: lengthErrors } : {}),
     unknown_fields: unknownFields,
     ...(misplacedNames.length > 0 ? { misplaced_params: misplacedNames } : {}),
     did_you_mean: didYouMean,
@@ -1550,23 +1576,19 @@ function buildRepairTicket(
     attempt,
   };
 
-  if (rangeErrors.length > 0) {
-    repairTicket.range_errors = rangeErrors;
-  }
-
-  if (patternErrors.length > 0) {
-    repairTicket.pattern_errors = patternErrors;
-  }
-
-  if (lengthErrors.length > 0) {
-    repairTicket.length_errors = lengthErrors;
-  }
-
   if (otherErrors.length) repairTicket.other_errors = otherErrors;
   // Shared constraints and wrappers can report the same field more than once.
   for (const key of ["missing_required", "type_errors", "enum_violations", "format_errors", "range_errors", "pattern_errors", "length_errors", "other_errors"] as const) {
     const entries = repairTicket[key];
-    if (entries) (repairTicket[key] as unknown[]) = [...new Map(entries.map(e => [JSON.stringify(e), e])).values()];
+    if (!entries) continue;
+    const uniqueEntries = new Map<string, (typeof entries)[number]>();
+    for (const entry of entries) {
+      const entryKey = JSON.stringify(entry);
+      const previous = uniqueEntries.get(entryKey);
+      if (typeof previous === "object" && patternErrorDescriptions.has(previous)) continue;
+      uniqueEntries.set(entryKey, entry);
+    }
+    (repairTicket[key] as unknown[]) = [...uniqueEntries.values()];
   }
   return repairTicket;
 }
