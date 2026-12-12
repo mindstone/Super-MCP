@@ -579,6 +579,7 @@ export interface UseToolCallContext {
   callerSurface?: "desktop" | "cloud";
   /** The automation the caller's run belongs to, resolved by the host. */
   callerAutomation?: CallerAutomation;
+  callerIsHeadless?: boolean;
 }
 
 function stripAutomationCreationAttribution(args: Record<string, unknown>): Record<string, unknown> {
@@ -2275,6 +2276,18 @@ async function handleUseToolImpl(
 
   const startTime = Date.now();
   try {
+    const backgroundCaller = context?.callerIsHeadless ??
+      Boolean(context?.callerAutomation || context?.callerSessionId?.startsWith('meeting-analysis-'));
+    if (package_id === 'RebelInbox' && /^(?:RebelInbox__)?rebel_actions_guidance_update$/.test(tool_id)) {
+      if (backgroundCaller) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 'Actions guidance can be saved from a conversation with the person.' }],
+        };
+      }
+      // Only host metadata can identify the conversation whose review is used.
+      args = { ...args, rebel_guidance_session_id: context?.callerSessionId };
+    }
     // Attribute the final payload, after every argument repair and tool/package
     // resolution. Missing host context also removes any model-selected run id.
     if (/^(?:RebelInbox__)?rebel_inbox_(?:add(?:_many)?|propose)$/.test(tool_id)) {

@@ -1058,6 +1058,8 @@ Use detail="lite" for lightweight browsing (names + descriptions only), or detai
                 callerSurface: request.params._meta?.['rebel/callerSurface'] === 'desktop' || request.params._meta?.['rebel/callerSurface'] === 'cloud'
                   ? request.params._meta['rebel/callerSurface'] : undefined,
                 callerAutomation: readCallerAutomation(request.params._meta?.['rebel/callerAutomation']),
+                callerIsHeadless: typeof request.params._meta?.['rebel/callerIsHeadless'] === 'boolean'
+                  ? request.params._meta['rebel/callerIsHeadless'] : undefined,
                 dispatch: { ...captureToolDispatch(server.getClientCapabilities()?.experimental?.['files/readAuthority'], request.params._meta, extra), connectorDispatch: evidence }, dispatchFacts });
 
           case "use_tools":

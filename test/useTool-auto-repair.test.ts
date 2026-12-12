@@ -832,3 +832,33 @@ describe("automation creation provenance after all argument repairs", () => {
     }
   });
 });
+
+describe("Actions guidance save availability", () => {
+  it.each([
+    { callerSessionId: "host-run", callerAutomation: { automationId: "capture", automationName: "Capture" } },
+    { callerSessionId: "meeting-analysis-host-run" },
+    { callerSessionId: "onboarding-discovery", callerIsHeadless: true },
+  ])("keeps a guidance save out of a background run", async context => {
+    const toolId = "rebel_actions_guidance_update";
+    const schema = { type: "object", properties: { text: { type: "string" }, baseVersion: { type: "number" } } };
+    const { mockRegistry, mockCatalog, validator, mockClient } = createMocks(schema, { packageId: "RebelInbox", toolIds: [toolId] });
+    const result = await handleUseTool({
+      package_id: "RebelInbox", tool_id: toolId, args: { text: "Leave out routine recaps.", baseVersion: 1 },
+    }, mockRegistry, mockCatalog, validator, context);
+    expect(result.isError).toBe(true);
+    expect(mockClient.callTool).not.toHaveBeenCalled();
+  });
+
+  it("allows an attended follow-up in an automation conversation to reach the guidance tool", async () => {
+    const toolId = "rebel_actions_guidance_update";
+    const schema = { type: "object", properties: {
+      text: { type: "string" }, baseVersion: { type: "number" }, rebel_guidance_session_id: { type: "string" },
+    } };
+    const { mockRegistry, mockCatalog, validator, mockClient } = createMocks(schema, { packageId: "RebelInbox", toolIds: [toolId] });
+    const args = { text: "Leave out routine recaps.", baseVersion: 1 };
+    await handleUseTool({ package_id: "RebelInbox", tool_id: toolId, args: { ...args, rebel_guidance_session_id: "model-choice" } }, mockRegistry, mockCatalog, validator, {
+      callerSessionId: "host-run", callerAutomation: { automationId: "capture", automationName: "Capture" }, callerIsHeadless: false,
+    });
+    expect(mockClient.callTool).toHaveBeenCalledWith(toolId, { ...args, rebel_guidance_session_id: "host-run" });
+  });
+});
