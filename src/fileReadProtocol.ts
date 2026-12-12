@@ -61,7 +61,7 @@ export function relayConnectorStart(evidence: ConnectorDispatchEvidence, onprogr
     },
   };
 }
-export type ToolDispatchContext = ProgressContext & { connectorDispatch?: ConnectorDispatchEvidence } & (
+export type ToolDispatchContext = ProgressContext & { connectorDispatch?: ConnectorDispatchEvidence; inboxFilingCall?: string } & (
   | { kind: 'standalone'; signal?: AbortSignal; metadata?: Record<string, unknown> }
   | ({ kind: 'origin'; authority: unknown; metadata?: Record<string, unknown> } & OriginExtra));
 export interface ChildToolCallContext extends ProgressContext { writeMode?: WriteMode; readMode: ReadMode | 'unnegotiated'; metadata?: Record<string, unknown>; signal?: AbortSignal; connectorDispatch?: ConnectorDispatchEvidence }
@@ -84,9 +84,19 @@ export function captureToolDispatch(authority: unknown, metadata: Record<string,
     }) } : {}) };
 }
 
-/** Only the router's read decision belongs on a child request. */
+/** Only metadata selected by the router belongs on a child request. */
 export function childCallContext(context: ToolDispatchContext, mode?: ReadMode): ChildToolCallContext {
-  return { readMode: mode ?? 'unnegotiated', ...(mode ? { metadata: { 'files/readMode': mode } } : {}), signal: context.signal, ...(context.onprogress ? { onprogress: context.onprogress } : {}), connectorDispatch: context.connectorDispatch };
+  const metadata = {
+    ...(mode ? { 'files/readMode': mode } : {}),
+    ...(context.inboxFilingCall ? { 'rebel/inboxFilingCall': context.inboxFilingCall } : {}),
+  };
+  return {
+    readMode: mode ?? 'unnegotiated',
+    ...(mode || context.inboxFilingCall ? { metadata } : {}),
+    signal: context.signal,
+    ...(context.onprogress ? { onprogress: context.onprogress } : {}),
+    connectorDispatch: context.connectorDispatch,
+  };
 }
 
 const orderedProgressTransports = new WeakMap<Transport, Transport['onmessage']>();

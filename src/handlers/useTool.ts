@@ -579,6 +579,7 @@ export interface UseToolCallContext {
   callerSurface?: "desktop" | "cloud";
   /** The automation the caller's run belongs to, resolved by the host. */
   callerAutomation?: CallerAutomation;
+  inboxFilingCall?: string;
   callerIsHeadless?: boolean;
 }
 
@@ -2290,14 +2291,18 @@ async function handleUseToolImpl(
     }
     // Attribute the final payload, after every argument repair and tool/package
     // resolution. Missing host context also removes any model-selected run id.
-    if (/^(?:RebelInbox__)?rebel_inbox_(?:add(?:_many)?|propose)$/.test(tool_id)) {
+    const inboxFilingTool = /^(?:RebelInbox__)?rebel_inbox_(?:add(?:_many)?|propose)$/.test(tool_id);
+    if (inboxFilingTool) {
       const callerSessionId = context?.callerSessionId;
       const automation = callerSessionId ? context?.callerAutomation : undefined;
-      const stamp = (item: Record<string, unknown>) => attributeInboxItem(item, callerSessionId, automation);
+      const stamp = (item: Record<string, unknown>) => {
+        const { owner: _owner, ownerSetAt: _clock, _rebelInboxFilingCall: _call, ...content } = item;
+        return attributeInboxItem(content, callerSessionId, automation);
+      };
       const batch = Array.isArray(args.items);
       args = {
         // A batch envelope is not itself an Action, so it gains no source.
-        ...(batch && args.source === undefined ? args : stamp(args)),
+        ...(batch && args.source === undefined ? { ...stamp(args), source: undefined } : stamp(args)),
         ...(batch ? { items: args.items.map((item: unknown) => isRecord(item) ? stamp(item) : item) } : {}),
       };
     }
@@ -2319,7 +2324,11 @@ async function handleUseToolImpl(
       typeof _rebel_meeting_dispatch_capability === 'string' && _rebel_meeting_dispatch_capability.length > 0
       ? { ...args, _rebelMeetingDispatchCapability: _rebel_meeting_dispatch_capability }
       : args;
-    let toolResult = await registry.callTool(package_id, tool_id, connectorArgs, context?.dispatch ?? { kind: "standalone" });
+    const dispatch = context?.dispatch ?? { kind: "standalone" as const };
+    const connectorDispatch = package_id === 'RebelInbox' && inboxFilingTool && context?.inboxFilingCall
+      ? { ...dispatch, inboxFilingCall: context.inboxFilingCall }
+      : dispatch;
+    let toolResult = await registry.callTool(package_id, tool_id, connectorArgs, connectorDispatch);
     const downstreamIsError = isRecord(toolResult) && toolResult.isError === true;
     const recoveryEvidenceV1 = extractRecoveryEvidenceV1(toolResult);
     toolResult = stripConnectorRecoveryEvidence(toolResult);

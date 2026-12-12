@@ -1042,7 +1042,7 @@ export class StdioMcpClient implements McpClient {
           return this.client.callTool({
             name,
             arguments: args || {},
-            _meta: { "files/readMode": readMode, ...(context.writeMode && this.supportsFileWriteModes() ? { "files/writeMode": context.writeMode } : {}) },
+            _meta: { ...context.metadata, "files/readMode": readMode, ...(context.writeMode && this.supportsFileWriteModes() ? { "files/writeMode": context.writeMode } : {}) },
           }, undefined, {
             timeout,
             ...options,

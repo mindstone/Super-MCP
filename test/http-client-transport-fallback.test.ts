@@ -103,6 +103,44 @@ describe('HttpMcpClient SSE -> StreamableHTTP transport fallback', () => {
       .join('\n');
   }
 
+  it.each([
+    ['acme-helpdesk', {}],
+    ['RebelInbox', { 'rebel/inboxFilingCall': 'test-filing-call' }],
+  ])('sends only destination-appropriate metadata to %s', async (packageId, expectedMetadata) => {
+    const toolRequests: unknown[] = [];
+    globalThis.fetch = vi.fn(async (_url, init?: RequestInit) => {
+      const request = parseBody(init);
+      const headers = { 'content-type': 'application/json' };
+      if (request?.method === 'initialize') {
+        return new Response(makeInitializeResult(request.id), { headers });
+      }
+      if (request?.method === 'tools/call') {
+        toolRequests.push(request.params);
+        return new Response(JSON.stringify({
+          jsonrpc: '2.0', id: request.id, result: { content: [{ type: 'text', text: 'Filed' }] },
+        }), { headers });
+      }
+      return new Response(null, { status: 202 });
+    });
+
+    const client = new HttpMcpClient(packageId, ssePackage(packageId, { transportType: undefined }));
+    try {
+      await client.connect();
+      const readMode = { version: 1, mode: 'standalone' } as const;
+      await client.callTool('rebel_inbox_add', { title: 'Review report' }, {
+        readMode,
+        metadata: { 'files/readMode': readMode, 'rebel/inboxFilingCall': 'test-filing-call' },
+      });
+      expect(toolRequests).toEqual([{
+        name: 'rebel_inbox_add',
+        arguments: { title: 'Review report' },
+        _meta: { progressToken: expect.any(Number), ...expectedMetadata },
+      }]);
+    } finally {
+      await client.close();
+    }
+  });
+
   it('POST-only server shape: explicit-SSE GET 405 falls back to StreamableHTTP POST initialize and connects', async () => {
     const calls: FetchCall[] = [];
     globalThis.fetch = vi.fn(async (url: any, init?: RequestInit) => {

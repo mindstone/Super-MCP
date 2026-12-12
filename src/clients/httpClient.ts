@@ -1041,6 +1041,9 @@ export class HttpMcpClient implements McpClient {
     // Matches the outer SDK's 90-minute idle backstop; raw progress renews it.
     // The env var overrides the default.
     const timeout = getToolTimeout(this.config);
+    const inboxFilingCall = this.packageId === "RebelInbox"
+      ? context.metadata?.["rebel/inboxFilingCall"]
+      : undefined;
 
     logger.info("Calling tool on HTTP MCP", {
       package_id: this.packageId,
@@ -1058,6 +1061,7 @@ export class HttpMcpClient implements McpClient {
           return this.client.callTool({
             name,
             arguments: args || {},
+            ...(typeof inboxFilingCall === "string" ? { _meta: { "rebel/inboxFilingCall": inboxFilingCall } } : {}),
           }, undefined, {
             timeout,
             ...options,
