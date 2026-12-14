@@ -402,6 +402,8 @@ export interface ChildStatsEntry {
   pending_requests: boolean;
   /** Cumulative successful `createAndConnectClient()` completions for this package. */
   spawn_count: number;
+  /** Cloud launch generation captured at an actual client connect call. */
+  connect_attempt_generation?: string;
   /** Cumulative closures of an unused server: idle reaps and stops after catalog discovery. */
   reap_count: number;
   /** Cumulative non-reap, non-user eviction closures (unhealthy-client replacements). */
@@ -506,6 +508,7 @@ export class PackageRegistry {
   //   because `healthCheck()` returned non-ok in `getOrCreateClient()`.
   //   This is NOT a user-initiated stop and NOT an idle reap.
   private spawnCounts: Map<string, number> = new Map();
+  private connectAttemptGenerations = new Map<string, string>();
   private reapCounts: Map<string, number> = new Map();
   private evictionCounts: Map<string, number> = new Map();
   /** Incremented exactly once when a failed initial connect starts its bounded retry. */
@@ -884,6 +887,7 @@ export class PackageRegistry {
           oauthClientSecret: extConfig.oauthClientSecret,
           catalogId: extConfig.catalogId,
           setupStatus: extConfig.setupStatus,
+          cloudLaunchGeneration: extConfig.cloudLaunchGeneration,
           ...(extConfig.cloudRuntime?.runOn === "cloud" && {
             cloudPlacement: true,
             ...(extConfig.cloudLaunchBlocked === true && { cloudLaunchBlocked: true }),
@@ -1077,6 +1081,8 @@ export class PackageRegistry {
           // absent from the validated list. Every reason restarts, so only the label differs.
           applied.needsReload.push({ packageId: current.id, reason: "removed" });
         } else if (!isDeepStrictEqual({ ...current, env: undefined }, { ...next, env: undefined })) {
+          // A generation-only change must reload (e.g. A → B → A) so the router reports the current generation.
+          // A cloud env-only edit that advances the generation therefore reports "changed".
           applied.needsReload.push({ packageId: current.id, reason: "changed" });
         } else if (!isDeepStrictEqual(current.env, next.env)) {
           applied.needsReload.push({ packageId: current.id, reason: "env_changed" });
@@ -1135,7 +1141,8 @@ export class PackageRegistry {
         updated.notApplied.push({ packageId: current.id, reason: "not_stdio" });
         continue;
       }
-      if (!isDeepStrictEqual({ ...current, env: undefined }, { ...next, env: undefined })) {
+      if (!isDeepStrictEqual({ ...current, env: undefined, cloudLaunchGeneration: undefined },
+        { ...next, env: undefined, cloudLaunchGeneration: undefined })) {
         updated.notApplied.push({ packageId: current.id, reason: "identity_changed" });
         continue;
       }
@@ -1647,9 +1654,12 @@ export class PackageRegistry {
 
   setupBlockReason(packageId: string): SetupIncompleteReason | undefined {
     const pkg = this.getPackage(packageId);
+    const setupStatus = pkg?.setupStatus;
+    if (pkg?.cloudLaunchBlocked && setupStatus?.state === "blocked" && setupStatus.reason === "computer_required") {
+      return setupStatus.reason;
+    }
     if (pkg?.cloudPlacement && !this.isPackageHomed(packageId) &&
         (process.env.REBEL_SURFACE !== "cloud" || pkg.cloudLaunchBlocked)) return "cloud_reprovision_required";
-    const setupStatus = pkg?.setupStatus;
     return setupStatus?.state === "blocked" && !this.isPackageHomed(packageId)
       ? setupStatus.reason
       : undefined;
@@ -2609,6 +2619,10 @@ export class PackageRegistry {
       const timeoutMs = registryConnectTimeoutMs();
       let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
       let timedOut = false;
+      const generation = config.cloudLaunchGeneration;
+      if (typeof generation === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(generation)) {
+        this.connectAttemptGenerations.set(packageId, generation);
+      }
       const connectPromise = client.connect();
       connectPromise.then(
         async () => {
@@ -2729,6 +2743,7 @@ export class PackageRegistry {
       oauthClientSecret: extConfig.oauthClientSecret,
       catalogId: extConfig.catalogId,
       setupStatus: extConfig.setupStatus,
+      cloudLaunchGeneration: extConfig.cloudLaunchGeneration,
       ...(extConfig.cloudRuntime?.runOn === "cloud" && {
         cloudPlacement: true,
         ...(extConfig.cloudLaunchBlocked === true && { cloudLaunchBlocked: true }),
@@ -2888,6 +2903,7 @@ export class PackageRegistry {
       const client = this.clients.get(pkg.id);
       const lastActivity = this.lastActivity.get(pkg.id) ?? null;
       const catalogDiagnostics = catalog?.getPackageDiagnostics(pkg.id);
+      const connectAttemptGeneration = this.connectAttemptGenerations.get(pkg.id);
 
       // Best-effort PID extraction without narrowing the `McpClient`
       // interface. Only `StdioMcpClient` has `transport.pid` (available after
@@ -2913,6 +2929,7 @@ export class PackageRegistry {
         // pending") match the existing reap behaviour.
         pending_requests: client?.hasPendingRequests?.() === true,
         spawn_count: this.spawnCounts.get(pkg.id) ?? 0,
+        ...(connectAttemptGeneration && { connect_attempt_generation: connectAttemptGeneration }),
         reap_count: this.reapCounts.get(pkg.id) ?? 0,
         eviction_count: this.evictionCounts.get(pkg.id) ?? 0,
         connect_retry_count: this.connectRetryCounts.get(pkg.id) ?? 0,

@@ -1,3 +1,4 @@
+import { COMPUTER_REQUIRED_GUIDANCE } from './utils/setupIncompleteMessage.js';
 import { writeOutputsSchema } from './fileWriteProtocol.js';
 import { getLogger } from './logging.js';
 import type {
@@ -26,6 +27,7 @@ export interface UnavailableCatalogPackage {
   package_id: string;
   status: Exclude<CatalogStatus, "ready">;
   reason: string;
+  message?: string;
   retry_in_ms: number | null;
   next_retry_at: number | null;
 }
@@ -72,6 +74,7 @@ export function listUnavailablePackages(
       package_id: pkg.id,
       status: state.catalogStatus,
       reason: state.reason ?? "Package is unavailable.",
+      ...(state.reason === "computer_required" && { message: COMPUTER_REQUIRED_GUIDANCE }),
       retry_in_ms: state.retryInMs,
       next_retry_at: state.nextRetryAt,
     }];

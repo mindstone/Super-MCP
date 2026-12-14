@@ -8,6 +8,7 @@ import {
   buildPackageSummary,
   getDiscoveryPackageState,
 } from "../catalogFormatters.js";
+import { COMPUTER_REQUIRED_GUIDANCE } from "../utils/setupIncompleteMessage.js";
 import { coerceStringifiedBoolean, coerceStringifiedNumber } from "../utils/normalizeInput.js";
 
 export async function handleListToolPackages(
@@ -52,7 +53,8 @@ export async function handleListToolPackages(
       auth_mode: authMode,
       tool_count: catalog.countTools(pkg.id),
       health,
-      summary: pkg.description || buildPackageSummary(pkg, catalog),
+      summary: state.reason === "computer_required"
+        ? COMPUTER_REQUIRED_GUIDANCE : pkg.description || buildPackageSummary(pkg, catalog),
       visibility: pkg.visibility,
       catalog_status: state.catalogStatus,
       catalog_error: state.reason,

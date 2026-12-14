@@ -9,7 +9,7 @@ export interface StandardMcpConfig {
 
 // Wire contract mirrored by Rebel's src/shared/types/mcp.ts (MCP_SETUP_INCOMPLETE_REASONS).
 // Keep both reason lists in sync; Rebel's mcpSetupStatusContract.test.ts enforces parity.
-export const SETUP_INCOMPLETE_REASONS = ['missing_managed_credentials', 'cloud_reprovision_required', 'reconnect_required'] as const;
+export const SETUP_INCOMPLETE_REASONS = ['missing_managed_credentials', 'cloud_reprovision_required', 'reconnect_required', 'computer_required'] as const;
 export type SetupIncompleteReason = (typeof SETUP_INCOMPLETE_REASONS)[number];
 
 export interface PackageSetupStatus {
@@ -28,6 +28,8 @@ export function getToolTimeout(config: Pick<PackageConfig, 'timeout'>): number {
 export interface StandardServerConfig {
   cloudRuntime?: { runOn?: 'cloud' };
   cloudLaunchBlocked?: boolean;
+  /** Opaque launch generation assigned by the cloud config writer. */
+  cloudLaunchGeneration?: string;
   command?: string;
   args?: string[];
   env?: Record<string, string>;
@@ -97,6 +99,7 @@ export interface ExtendedServerConfig extends StandardServerConfig {
 export interface PackageConfig {
   cloudPlacement?: true;
   cloudLaunchBlocked?: true;
+  cloudLaunchGeneration?: string;
   id: string;
   name: string;
   description?: string;

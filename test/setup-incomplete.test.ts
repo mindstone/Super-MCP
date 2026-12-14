@@ -87,6 +87,31 @@ describe('setup_incomplete package carrier', () => {
     },
   );
 
+  it('gives computer guidance on discovery and tool calls without connecting', async () => {
+    const registry = new PackageRegistry({
+      mcpServers: {
+        Local: {
+          type: 'http', url: 'http://localhost:3210/mcp', description: 'Local endpoint',
+          cloudLaunchBlocked: true, setupStatus: { state: 'blocked', reason: 'computer_required' },
+        },
+      },
+    });
+    const catalog = new Catalog(registry);
+    const getClient = vi.spyOn(registry, 'getClient');
+    await catalog.refreshPackage('Local');
+    const message = 'This connection runs on the computer where it was set up. To use it, open this conversation in Rebel on that computer.';
+    await expect(handleListTools({ package_id: 'Local' }, catalog, null, registry)).rejects.toMatchObject({ message });
+    const discovery = await handleListToolPackages({}, registry, catalog);
+    expect(JSON.parse(discovery.content[0].text).packages[0]).toMatchObject({
+      catalog_status: 'setup_incomplete', catalog_error: 'computer_required', summary: message,
+    });
+    await expect(handleUseTool({ package_id: 'Local', tool_id: 'run', args: {} }, registry, catalog, {} as Validator))
+      .rejects.toMatchObject({ message, data: { status: 'setup_incomplete', reason: 'computer_required' } });
+    expect(getClient).not.toHaveBeenCalled();
+    expect(registry.getChildStats()[0]).toMatchObject({ spawn_count: 0, connected: false });
+    await registry.closeAll();
+  });
+
   it('does not spawn a blocked package and reports its reason from list_tool_packages', async () => {
     const { registry, catalog } = createBlockedPackage();
 
