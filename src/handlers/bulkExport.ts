@@ -1,6 +1,5 @@
 import type { ToolDispatchContext } from '../fileReadProtocol.js';
 import { setupIncompleteMessage } from "../utils/setupIncompleteMessage.js";
-import { once } from "node:events";
 import { createWriteStream } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -26,10 +25,11 @@ const logger = getLogger();
 
 const BULK_EXPORT_MAX_RETRIES = 3;
 const BULK_EXPORT_RETRY_BASE_MS = 1_000;
-const BULK_EXPORT_TIMEOUT_MS = 10 * 60 * 1_000;
-const BULK_EXPORT_TIMEOUT_MESSAGE = "Bulk export timed out after 10 minutes.";
+// No overall time limit and no page-size limit. The export is bounded by
+// max_pages (a loop bound), each page call's own timeout, and the caller's
+// cancel signal; a page's output is already in memory when it arrives, and
+// rows stream to the output file, so a byte cap on it would bound nothing.
 const BULK_EXPORT_ABORTED_MESSAGE = "Bulk export was cancelled.";
-export const BULK_EXPORT_MAX_PAGE_BYTES = 10 * 1024 * 1024;
 const BULK_EXPORT_ERROR_DIAGNOSTIC_CHARS = 500;
 const BULK_EXPORT_ERROR_TRUNCATED_SUFFIX = "…[truncated]";
 
@@ -543,11 +543,21 @@ async function waitForDrainOrAbort(stream: NodeJS.WritableStream, signal: AbortS
     return;
   }
 
-  await Promise.race([
-    once(stream, "drain"),
-    once(stream, "error"),
-    once(signal, "abort"),
-  ]);
+  // Remove every listener once one fires: a listener left on the stream or the
+  // signal for each row would pile up for the length of the export.
+  await new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      stream.removeListener("drain", onDrain);
+      stream.removeListener("error", onError);
+      signal.removeEventListener("abort", onAbort);
+    };
+    const onDrain = () => { cleanup(); resolve(); };
+    const onAbort = () => { cleanup(); resolve(); };
+    const onError = (error: Error) => { cleanup(); reject(error); };
+    stream.once("drain", onDrain);
+    stream.once("error", onError);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function getAbortMessage(signal: AbortSignal): string {
@@ -557,33 +567,6 @@ function getAbortMessage(signal: AbortSignal): string {
     : reason instanceof Error
       ? reason.message
       : BULK_EXPORT_ABORTED_MESSAGE;
-}
-
-function combineAbortSignals(primary: AbortSignal, secondary?: AbortSignal): AbortSignal {
-  if (!secondary) {
-    return primary;
-  }
-
-  const controller = new AbortController();
-  const abortFrom = (signal: AbortSignal) => {
-    if (!controller.signal.aborted) {
-      controller.abort(signal.reason ?? BULK_EXPORT_ABORTED_MESSAGE);
-    }
-  };
-
-  if (primary.aborted) {
-    abortFrom(primary);
-  } else {
-    primary.addEventListener("abort", () => abortFrom(primary), { once: true });
-  }
-
-  if (secondary.aborted) {
-    abortFrom(secondary);
-  } else {
-    secondary.addEventListener("abort", () => abortFrom(secondary), { once: true });
-  }
-
-  return controller.signal;
 }
 
 async function runBulkExport(params: RunBulkExportParams): Promise<BulkExportOutput> {
@@ -670,12 +653,6 @@ async function runBulkExport(params: RunBulkExportParams): Promise<BulkExportOut
         break;
       }
 
-      const rawPageBytes = Buffer.byteLength(result.output);
-      if (rawPageBytes > BULK_EXPORT_MAX_PAGE_BYTES) {
-        pushError(errors, `Page ${page + 1} raw output exceeded 10MB; lower the tool's page size.`);
-        break;
-      }
-
       const parsed = result.payload.data;
 
       let items: unknown[];
@@ -691,8 +668,16 @@ async function runBulkExport(params: RunBulkExportParams): Promise<BulkExportOut
         items = [parsed];
       }
 
+      let cancelledMidPage = false;
       for (const item of items) {
         if (streamError) {
+          break;
+        }
+        // Stop writing as soon as the caller cancels: the rest of the page
+        // would otherwise pile up in the stream's buffer, and a cancelled
+        // export must not be reported as complete.
+        if (params.signal.aborted) {
+          cancelledMidPage = true;
           break;
         }
 
@@ -707,6 +692,14 @@ async function runBulkExport(params: RunBulkExportParams): Promise<BulkExportOut
 
         lines++;
         bytes += Buffer.byteLength(line);
+      }
+
+      if (cancelledMidPage || params.signal.aborted) {
+        const abortMessage = getAbortMessage(params.signal);
+        if (!errors.includes(abortMessage)) {
+          pushError(errors, abortMessage);
+        }
+        break;
       }
 
       page++;
@@ -907,9 +900,7 @@ export async function handleBulkExport(
     }
   }
 
-  const controller = new AbortController();
-  const signal = combineAbortSignals(controller.signal, externalSignal);
-  const timeout = setTimeout(() => controller.abort(BULK_EXPORT_TIMEOUT_MESSAGE), BULK_EXPORT_TIMEOUT_MS);
+  const signal = externalSignal ?? new AbortController().signal;
 
   try {
     const result = await runBulkExport({
@@ -930,6 +921,9 @@ export async function handleBulkExport(
           // the active-use lease and gets the atomic pre-send liveness
           // re-establish — closing the idle-reaper -32000 race for bulk_export.
           // Propagate this page's originating authority and cancellation.
+          // The abort listener is removed once the page settles: left in place it
+          // would keep every finished page's response reachable until the export ends.
+          let onAbort: (() => void) | undefined;
           const toolResult = await Promise.race([
             registry.callTool(parsedInput.packageId, toolName, args, { ...dispatchContext, signal }),
             new Promise<never>((_resolve, reject) => {
@@ -937,13 +931,12 @@ export async function handleBulkExport(
                 reject(new Error(getAbortMessage(signal)));
                 return;
               }
-              signal.addEventListener(
-                "abort",
-                () => reject(new Error(getAbortMessage(signal))),
-                { once: true },
-              );
+              onAbort = () => reject(new Error(getAbortMessage(signal)));
+              signal.addEventListener("abort", onAbort, { once: true });
             }),
-          ]);
+          ]).finally(() => {
+            if (onAbort) signal.removeEventListener("abort", onAbort);
+          });
           registry.notifyActivity(parsedInput.packageId);
           return extractMcpResult(toolResult);
         } catch (error) {
@@ -968,7 +961,5 @@ export async function handleBulkExport(
       error: oauthErrorLogText(error, toErrorMessage(error)),
     });
     return errorResponse(toErrorMessage(error));
-  } finally {
-    clearTimeout(timeout);
   }
 }

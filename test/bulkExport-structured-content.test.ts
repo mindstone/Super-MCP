@@ -1,8 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { getEventListeners } from "node:events";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { handleBulkExport, BULK_EXPORT_MAX_PAGE_BYTES } from "../src/handlers/bulkExport.js";
+import { handleBulkExport } from "../src/handlers/bulkExport.js";
 import type { Catalog } from "../src/catalog.js";
 import type { PackageRegistry } from "../src/registry.js";
 import type { BulkExportInput, BulkExportOutput } from "../src/types.js";
@@ -43,7 +44,7 @@ describe("bulk_export result payloads", () => {
       getTool: () => ({ tool: { annotations: { readOnlyHint: true } } }),
     } as unknown as Catalog;
 
-    const runText = async (options: Partial<BulkExportInput> = {}): Promise<string> => {
+    const runText = async (options: Partial<BulkExportInput> = {}, signal?: AbortSignal): Promise<string> => {
       const result = await handleBulkExport({
         package_id: "example",
         tool_id: "list_attendees",
@@ -51,10 +52,11 @@ describe("bulk_export result payloads", () => {
         output_file: "attendees.ndjson",
         items_path: "attendees",
         ...options,
-      }, registry, catalog);
+      }, registry, catalog, signal);
       return result.content[0].text;
     };
-    const run = async (options: Partial<BulkExportInput> = {}): Promise<BulkExportOutput> => JSON.parse(await runText(options));
+    const run = async (options: Partial<BulkExportInput> = {}, signal?: AbortSignal): Promise<BulkExportOutput> =>
+      JSON.parse(await runText(options, signal));
     const readOutput = () => fs.readFile(path.join(workspace, ".rebel", "exports", "attendees.ndjson"), "utf8");
     return { run, runText, callTool, readOutput };
   }
@@ -165,17 +167,86 @@ describe("bulk_export result payloads", () => {
     expect(callTool).toHaveBeenCalledTimes(4);
   }, 15_000);
 
-  it("applies the 10MB page cap to the serialized structuredContent", async () => {
-    const { run, callTool } = createHarness({
+  it("exports a page over 10MB: the page is already in memory, so a size cap would bound nothing", async () => {
+    const value = "é".repeat(6 * 1024 * 1024);
+    const { run, callTool, readOutput } = createHarness({
       content: [],
-      structuredContent: { attendees: [{ value: "é".repeat(BULK_EXPORT_MAX_PAGE_BYTES / 2) }] },
+      structuredContent: { attendees: [{ value }] },
     });
 
     const result = await run();
-    expect(result).toMatchObject({ status: "failed", pages: 0, lines: 0 });
-    expect(result.errors?.join(" ")).toContain("exceeded 10MB");
+    expect(result).toMatchObject({ status: "complete", pages: 1, lines: 1 });
+    expect(result.errors ?? []).toEqual([]);
     expect(callTool).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(await readOutput())).toEqual({ value });
+  }, 30_000);
+
+  it("lets an export run past 10 minutes: max_pages, each call's own timeout and the caller's cancel bound it", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const page = { content: [{ type: "text", text: JSON.stringify({ attendees: [{ id: 1 }] }) }] };
+      const { run, callTool, readOutput } = createHarness(page);
+      callTool.mockReset();
+      let markCalled!: () => void;
+      const called = new Promise<void>((resolve) => { markCalled = resolve; });
+      callTool.mockImplementation(() => {
+        markCalled();
+        return new Promise((resolve) => setTimeout(() => resolve(page), 11 * 60 * 1_000));
+      });
+
+      const pending = run();
+      await called;
+      await vi.advanceTimersByTimeAsync(11 * 60 * 1_000 + 1);
+      const result = await pending;
+
+      expect(result).toMatchObject({ status: "complete", pages: 1, lines: 1 });
+      expect(result.errors ?? []).toEqual([]);
+      expect(await readOutput()).toBe('{"id":1}\n');
+    } finally {
+      vi.useRealTimers();
+    }
   }, 15_000);
+
+  it("leaves no listeners on the caller's signal once pages and slow writes finish", async () => {
+    // Rows big enough that each write waits for the file to drain.
+    const rows = (start: number) => Array.from({ length: 4 }, (_, i) => ({ id: start + i, pad: "x".repeat(200_000) }));
+    const { run } = createHarness(
+      { content: [], structuredContent: { attendees: rows(0), nextCursor: "p2" } },
+      { content: [], structuredContent: { attendees: rows(4), nextCursor: "p3" } },
+      { content: [], structuredContent: { attendees: rows(8), nextCursor: null } },
+    );
+    const controller = new AbortController();
+
+    const result = await run({ pagination: { token_field: "nextCursor", input_param: "cursor" } }, controller.signal);
+
+    expect(result).toMatchObject({ status: "complete", pages: 3, lines: 12 });
+    // A listener left per page would keep that page's response in memory until the export ends.
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+  }, 30_000);
+
+  it("stops writing a page when the caller cancels mid-page, and does not report it complete", async () => {
+    const controller = new AbortController();
+    const attendees = Array.from({ length: 20 }, (_, i) => ({ id: i, pad: "x".repeat(200_000) }));
+    // The third row cancels when it is written out (its second serialisation; the
+    // first is reading the page), as a caller might while the page is being written.
+    let serialisations = 0;
+    Object.defineProperty(attendees[2], "toJSON", {
+      enumerable: false,
+      value(this: Record<string, unknown>) {
+        serialisations++;
+        if (serialisations === 2) controller.abort();
+        return { id: this.id, pad: this.pad };
+      },
+    });
+    const { run } = createHarness({ content: [], structuredContent: { attendees } });
+
+    const result = await run({}, controller.signal);
+
+    expect(serialisations).toBe(2);
+    expect(result.status).not.toBe("complete");
+    expect(result.lines).toBeLessThan(20);
+    expect(result.errors?.join(" ")).toMatch(/abort|cancel/i);
+  }, 30_000);
 
   it.each([null, [], "invalid", 42])("rejects non-object structuredContent (%j)", async (structuredContent) => {
     const { run, callTool } = createHarness({
