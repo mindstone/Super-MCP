@@ -1655,9 +1655,6 @@ export class PackageRegistry {
   setupBlockReason(packageId: string): SetupIncompleteReason | undefined {
     const pkg = this.getPackage(packageId);
     const setupStatus = pkg?.setupStatus;
-    if (pkg?.cloudLaunchBlocked && setupStatus?.state === "blocked" && setupStatus.reason === "computer_required") {
-      return setupStatus.reason;
-    }
     if (pkg?.cloudPlacement && !this.isPackageHomed(packageId) &&
         (process.env.REBEL_SURFACE !== "cloud" || pkg.cloudLaunchBlocked)) return "cloud_reprovision_required";
     return setupStatus?.state === "blocked" && !this.isPackageHomed(packageId)
