@@ -550,6 +550,7 @@ interface SuperMcpTelemetryMeta {
   packageId: string;
   toolId: string;
   durationMs: number;
+  connectorHome?: 'local' | 'cloud';
   outputChars?: number;
   truncated?: boolean;
   resultId?: string;
@@ -652,6 +653,7 @@ function applyOuterMeta(
       packageId: options.superMcp.packageId,
       toolId: options.superMcp.toolId,
       durationMs: options.superMcp.durationMs,
+      ...(options.superMcp.connectorHome ? { connectorHome: options.superMcp.connectorHome } : {}),
       ...(options.superMcp.recoveryEvidenceV1 ? { recoveryEvidenceV1: options.superMcp.recoveryEvidenceV1 } : {}),
       ...(!options.isError && options.superMcp.progressDigestV1 ? { progressDigestV1: options.superMcp.progressDigestV1 } : {}),
       ...(options.superMcp.outputChars !== undefined ? { outputChars: options.superMcp.outputChars } : {}),
@@ -2325,9 +2327,12 @@ async function handleUseToolImpl(
       ? { ...args, _rebelMeetingDispatchCapability: _rebel_meeting_dispatch_capability }
       : args;
     const dispatch = context?.dispatch ?? { kind: "standalone" as const };
-    const connectorDispatch = package_id === 'RebelInbox' && inboxFilingTool && context?.inboxFilingCall
+    // Updates carry the filing context too; only the regex above stamps attribution.
+    const inboxFilingContext = inboxFilingTool || tool_id === 'rebel_inbox_update' || tool_id === 'RebelInbox__rebel_inbox_update';
+    const connectorDispatch = package_id === 'RebelInbox' && inboxFilingContext && context?.inboxFilingCall
       ? { ...dispatch, inboxFilingCall: context.inboxFilingCall }
       : dispatch;
+    const connectorHomed = registry.isPackageHomed?.(package_id);
     let toolResult = await registry.callTool(package_id, tool_id, connectorArgs, connectorDispatch);
     const downstreamIsError = isRecord(toolResult) && toolResult.isError === true;
     const recoveryEvidenceV1 = extractRecoveryEvidenceV1(toolResult);
@@ -2624,6 +2629,7 @@ async function handleUseToolImpl(
         packageId: package_id,
         toolId: tool_id,
         durationMs: duration,
+        ...(connectorHomed !== undefined ? { connectorHome: connectorHomed ? 'cloud' : 'local' } : {}),
         ...(recoveryEvidenceV1 ? { recoveryEvidenceV1 } : {}),
         ...(progressDigestV1 ? { progressDigestV1 } : {}),
         outputChars: typeof result.telemetry.output_chars === "number"

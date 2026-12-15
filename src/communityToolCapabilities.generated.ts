@@ -170,7 +170,10 @@ export const CAPABILITY_BY_CATALOG_ID: Readonly<Record<string, Readonly<Record<s
   "beeper": {
     "get_chat_messages": { capability: "read" },
     "list_chats": { capability: "read" },
+    "list_messages": { capability: "read" },
     "list_networks": { capability: "read" },
+    "search": { capability: "read" },
+    "search_chats": { capability: "read" },
     "search_contacts": { capability: "read" },
     "search_messages": { capability: "read" },
     "send_media": { capability: "local-fs" },
