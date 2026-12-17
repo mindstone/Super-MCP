@@ -704,6 +704,16 @@ async function runBulkExport(params: RunBulkExportParams): Promise<BulkExportOut
 
       page++;
 
+      // A tool that could fetch only part of a page (for example, rate-limited
+      // part way through its own page walk) marks its answer incomplete. The
+      // rows it did return are kept, but the export must not read as complete.
+      const incomplete = incompleteMarker(parsed);
+      if (incomplete) {
+        const note = incomplete.note ? ` ${incomplete.note}` : "";
+        pushError(errors, `Page ${page}: the tool returned only part of this page's results.${note}`);
+        break;
+      }
+
       if (!params.pagination) {
         completedNaturally = true;
         break;
@@ -843,6 +853,19 @@ async function validatePackageAvailable(packageId: string, catalog: Catalog): Pr
   }
 
   return null;
+}
+
+/**
+ * Finds a tool's own "this answer is incomplete" mark: `incomplete: true` on the
+ * answer itself (Slack) or on an object directly inside it (Workday's `search`).
+ */
+function incompleteMarker(payload: unknown): { note?: string } | undefined {
+  if (!isRecord(payload)) return undefined;
+  const candidates = [payload, ...Object.values(payload).filter(isRecord)];
+  const marker = candidates.find((candidate) => candidate.incomplete === true);
+  if (!marker) return undefined;
+  const note = [marker.incomplete_note, marker.note].find((value): value is string => typeof value === "string");
+  return { note };
 }
 
 export async function handleBulkExport(

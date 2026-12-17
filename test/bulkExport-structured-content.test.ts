@@ -121,6 +121,36 @@ describe("bulk_export result payloads", () => {
     expect(await readOutput()).toBe('{"id":1}\n{"id":2}\n{"id":3}\n');
   }, 15_000);
 
+  it("reports partial, not complete, and stops when a page says it is incomplete (FOX-11517)", async () => {
+    const { run, callTool, readOutput } = createHarness(
+      { content: [], structuredContent: { attendees: [{ id: 1 }], incomplete: false, nextCursor: "page-2" } },
+      { content: [], structuredContent: { attendees: [{ id: 2 }], incomplete: true, incomplete_note: "Stopped by a rate limit.", nextCursor: "page-3" } },
+      { content: [], structuredContent: { attendees: [{ id: 3 }], nextCursor: null } },
+    );
+
+    const output = await run({ pagination: { token_field: "nextCursor", input_param: "cursor" } });
+    expect(output).toMatchObject({ status: "partial", pages: 2, lines: 2 });
+    expect(output.errors).toEqual(["Page 2: the tool returned only part of this page's results. Stopped by a rate limit."]);
+    expect(callTool).toHaveBeenCalledTimes(2);
+    expect(await readOutput()).toBe('{"id":1}\n{"id":2}\n');
+  });
+
+  it("reports partial when the incomplete mark sits on an object inside the answer (FOX-11517)", async () => {
+    const { run } = createHarness(
+      { content: [{ type: "text", text: JSON.stringify({ attendees: [{ id: 1 }], search: { mode: "client-side", incomplete: true, note: "The scan stopped early." } }) }] },
+    );
+
+    expect(await run()).toMatchObject({ status: "partial", lines: 1, errors: ["Page 1: the tool returned only part of this page's results. The scan stopped early."] });
+  });
+
+  it("reports partial for a single unpaginated answer marked incomplete (FOX-11517)", async () => {
+    const { run } = createHarness(
+      { content: [{ type: "text", text: JSON.stringify({ attendees: [{ id: 1 }], incomplete: true }) }] },
+    );
+
+    expect(await run()).toMatchObject({ status: "partial", lines: 1, errors: ["Page 1: the tool returned only part of this page's results."] });
+  });
+
   it("joins text JSON blocks and keeps text precedence over structuredContent", async () => {
     const { run, callTool, readOutput } = createHarness({
       content: [
