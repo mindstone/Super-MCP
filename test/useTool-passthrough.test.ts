@@ -195,16 +195,17 @@ describe("useTool passthrough contract", () => {
     expect(mockClient.callTool).toHaveBeenCalledTimes(2);
   });
 
-  it('passes the host meeting capability only to the connector, never into result args', async () => {
+  it('ignores the obsolete top-level meeting capability without leaking it to the connector or result', async () => {
     const secret = 'private-execution-capability';
     const { mockRegistry, mockCatalog, mockValidator, mockClient } = createUseToolMocks({ content: [{ type: 'text', text: 'ok' }] });
-    const response = await handleUseTool({
+    const input = {
       package_id: 'RebelMeetings', tool_id: 'rebel_meetings_schedule_bot',
       args: { meetingUrl: 'https://zoom.us/j/123' },
       _rebel_meeting_dispatch_capability: secret,
-    }, mockRegistry, mockCatalog, mockValidator);
+    };
+    const response = await handleUseTool(input, mockRegistry, mockCatalog, mockValidator);
     expect(mockClient.callTool).toHaveBeenCalledWith('rebel_meetings_schedule_bot', {
-      meetingUrl: 'https://zoom.us/j/123', _rebelMeetingDispatchCapability: secret,
+      meetingUrl: 'https://zoom.us/j/123',
     });
     expect(JSON.stringify(response)).not.toContain(secret);
     expect(parseEnvelope(response).args_used).toEqual({ meetingUrl: 'https://zoom.us/j/123' });

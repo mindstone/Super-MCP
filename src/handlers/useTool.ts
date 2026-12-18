@@ -1617,7 +1617,6 @@ async function handleUseToolImpl(
     _rebel_staged?: boolean;
     _rebel_staged_message?: string;
     _rebel_attempt_scope?: string;
-    _rebel_meeting_dispatch_capability?: string;
   },
   registry: PackageRegistry,
   catalog: Catalog,
@@ -1652,7 +1651,6 @@ async function handleUseToolImpl(
     _rebel_staged: _,
     _rebel_staged_message: __,
     _rebel_attempt_scope: ___,
-    _rebel_meeting_dispatch_capability: ____,
     ...cleanForContinuation
   } = input;
   if (cleanForContinuation.output_offset !== undefined) {
@@ -1693,7 +1691,6 @@ async function handleUseToolImpl(
     _rebel_staged,
     _rebel_staged_message,
     _rebel_attempt_scope,
-    _rebel_meeting_dispatch_capability,
     ...cleanInput
   } = input;
   // Attribution for the attempt counter only. A non-empty string is a caller we
@@ -2322,10 +2319,6 @@ async function handleUseToolImpl(
     // reaper cannot close the client mid-flight and a transport that closed
     // before any bytes were sent is re-established (no auto-retry on mid-call
     // close). Replaces the separate `getClient` + `client.callTool` seam.
-    const connectorArgs = package_id === 'RebelMeetings' && tool_id === 'rebel_meetings_schedule_bot' &&
-      typeof _rebel_meeting_dispatch_capability === 'string' && _rebel_meeting_dispatch_capability.length > 0
-      ? { ...args, _rebelMeetingDispatchCapability: _rebel_meeting_dispatch_capability }
-      : args;
     const dispatch = context?.dispatch ?? { kind: "standalone" as const };
     // Updates carry the filing context too; only the regex above stamps attribution.
     const inboxFilingContext = inboxFilingTool || tool_id === 'rebel_inbox_update' || tool_id === 'RebelInbox__rebel_inbox_update';
@@ -2333,7 +2326,7 @@ async function handleUseToolImpl(
       ? { ...dispatch, inboxFilingCall: context.inboxFilingCall }
       : dispatch;
     const connectorHomed = registry.isPackageHomed?.(package_id);
-    let toolResult = await registry.callTool(package_id, tool_id, connectorArgs, connectorDispatch);
+    let toolResult = await registry.callTool(package_id, tool_id, args, connectorDispatch);
     const downstreamIsError = isRecord(toolResult) && toolResult.isError === true;
     const recoveryEvidenceV1 = extractRecoveryEvidenceV1(toolResult);
     toolResult = stripConnectorRecoveryEvidence(toolResult);
