@@ -1,9 +1,10 @@
 import { childCallContext, FileReadAdmissionError, relayConnectorStart, type ToolDispatchContext } from '../fileReadProtocol.js';
+import { buildOuter, MATERIALIZATION_THRESHOLD_CHARS, type MaterializationMeta, type OuterPassthroughMeta, type UseToolOuter } from "./useToolOuter.js";
 import { risingProgress } from '../clients/requestQueueProgress.js';
 import { setupIncompleteMessage } from "../utils/setupIncompleteMessage.js";
 import { randomUUID } from "crypto";
 import { computeProgressDigest, type ProgressDigestV1 } from './progressDigest.js';
-import { extractRecoveryEvidenceV1, stripConnectorRecoveryEvidence, type RecoveryEvidenceV1 } from "./recoveryEvidence.js";
+import { extractRecoveryEvidenceV1, stripConnectorRecoveryEvidence } from "./recoveryEvidence.js";
 import {
   UseToolInput,
   UseToolOutput,
@@ -176,12 +177,6 @@ function handleContinuation(
 }
 const LARGE_OUTPUT_WARNING_THRESHOLD = 150_000;
 const DEFAULT_MAX_OUTPUT_CHARS = 100_000;
-
-// Materialization threshold: save outputs > 20K chars to file instead of keeping in context.
-// Separate from DEFAULT_MAX_OUTPUT_CHARS (100K) which drives truncation + continuation chunk size.
-// With auto-materialization, data isn't lost — it's saved to .rebel/tool-outputs/, where the
-// host's file tools can read it in sections or search it.
-const MATERIALIZATION_THRESHOLD_CHARS = 20_000;
 
 // Safety net threshold: if serialized output exceeds this after all truncation,
 // replace with placeholder + continuation. Set above the default truncation limit
@@ -532,43 +527,6 @@ function deriveAllowlistedConnectDiagnostics(
  * See docs/project/SUPER_MCP_PASSTHROUGH_CONTRACT.md and the
  * `super-mcp-passthrough` boundary registry entry.
  */
-interface OuterPassthroughMeta {
-  /** Hoisted from inner._meta.ui when shaped like a usable McpAppUiMeta record. */
-  ui?: Record<string, unknown>;
-  /** Hoisted from inner.structuredContent (type-opaque). */
-  structuredContent?: unknown;
-}
-
-interface SuperMcpResolution {
-  from: string;
-  to: string;
-}
-
-interface SuperMcpTelemetryMeta {
-  /** Constructed result control evidence; never logged or classified upstream. */
-  recoveryEvidenceV1?: RecoveryEvidenceV1;
-  packageId: string;
-  toolId: string;
-  durationMs: number;
-  connectorHome?: 'local' | 'cloud';
-  outputChars?: number;
-  truncated?: boolean;
-  resultId?: string;
-  dryRun?: boolean;
-  continuation?: boolean;
-  staged?: boolean;
-  /** Argument-shape normalisations applied (e.g. "coerce_undefined_args"). */
-  normalisations?: string[];
-  /** Package alias resolution (e.g. bare "GoogleWorkspace" -> instance id). */
-  packageResolution?: SuperMcpResolution;
-  /** Bare-tool-name resolution across packages. */
-  toolResolution?: SuperMcpResolution & { packageId: string };
-}
-
-interface SuperMcpProducerMeta extends SuperMcpTelemetryMeta {
-  progressDigestV1?: ProgressDigestV1;
-}
-
 /** What the server's egress needs for its dispatch label: the package id as resolved, and the error dispatch threw before any rewriting. */
 export interface UseToolDispatchFacts { packageId?: string; error?: unknown }
 export interface UseToolCallContext {
@@ -586,16 +544,6 @@ export interface UseToolCallContext {
 
 function stripAutomationCreationAttribution(args: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(args).filter(([key]) => key !== "createdBy" && !key.startsWith("__rebel")));
-}
-
-interface MaterializationMeta {
-  status: "materialized" | "oversized_output";
-  originalChars?: number;
-  /** The saved file; for a result with images, the JSON archive holding the image data. */
-  filePath?: string;
-  /** For a result with images whose text was saved on its own: that text file. */
-  textFilePath?: string;
-  imageFiles?: string[];
 }
 
 /**
@@ -638,83 +586,6 @@ function extractInnerPassthroughMeta(toolResult: unknown): OuterPassthroughMeta 
  * - Conditionally emits `_meta.materialization` (only when materialisation fired).
  * - Hoists `structuredContent` to the outer block when present and not an error.
  */
-// INVARIANT: The only caller of this function is buildOuter. See SUPER_MCP_PASSTHROUGH_CONTRACT.md § Single-egress invariant.
-function applyOuterMeta(
-  outer: { content: Array<unknown>; isError?: boolean; _meta?: Record<string, unknown>; structuredContent?: unknown },
-  options: {
-    passthrough: OuterPassthroughMeta;
-    superMcp: SuperMcpProducerMeta;
-    materialization?: MaterializationMeta;
-    isError: boolean;
-  },
-): void {
-  const meta: Record<string, unknown> = {
-    superMcp: {
-      packageId: options.superMcp.packageId,
-      toolId: options.superMcp.toolId,
-      durationMs: options.superMcp.durationMs,
-      ...(options.superMcp.connectorHome ? { connectorHome: options.superMcp.connectorHome } : {}),
-      ...(options.superMcp.recoveryEvidenceV1 ? { recoveryEvidenceV1: options.superMcp.recoveryEvidenceV1 } : {}),
-      ...(!options.isError && options.superMcp.progressDigestV1 ? { progressDigestV1: options.superMcp.progressDigestV1 } : {}),
-      ...(options.superMcp.outputChars !== undefined ? { outputChars: options.superMcp.outputChars } : {}),
-      ...(options.superMcp.truncated !== undefined ? { truncated: options.superMcp.truncated } : {}),
-      ...(options.superMcp.resultId !== undefined ? { resultId: options.superMcp.resultId } : {}),
-      ...(options.superMcp.dryRun ? { dryRun: true } : {}),
-      ...(options.superMcp.continuation ? { continuation: true } : {}),
-      ...(options.superMcp.staged ? { staged: true } : {}),
-      ...(options.superMcp.normalisations && options.superMcp.normalisations.length > 0
-        ? { normalisations: options.superMcp.normalisations }
-        : {}),
-      ...(options.superMcp.packageResolution ? { packageResolution: options.superMcp.packageResolution } : {}),
-      ...(options.superMcp.toolResolution ? { toolResolution: options.superMcp.toolResolution } : {}),
-    },
-  };
-
-  // Spec passthrough only applied to non-error results: an inner error envelope
-  // is malformed by definition; surfacing its _meta.ui / structuredContent on
-  // the outer block would mis-route consumers.
-  if (!options.isError && options.passthrough.ui) {
-    meta.ui = options.passthrough.ui;
-  }
-
-  if (options.materialization) {
-    meta.materialization = options.materialization;
-  }
-
-  outer._meta = meta;
-
-  if (!options.isError && options.passthrough.structuredContent !== undefined) {
-    outer.structuredContent = options.passthrough.structuredContent;
-  }
-}
-
-interface UseToolOuter {
-  content: Array<unknown>;
-  isError: boolean;
-  _meta?: Record<string, unknown>;
-  structuredContent?: unknown;
-}
-
-function buildOuter(args: {
-  content: Array<unknown>;
-  isError: boolean;
-  superMcp: SuperMcpProducerMeta & { dryRun?: boolean; continuation?: boolean; staged?: boolean };
-  passthrough?: OuterPassthroughMeta;
-  materialization?: MaterializationMeta;
-}): UseToolOuter {
-  const outer: UseToolOuter = {
-    content: args.content,
-    isError: args.isError,
-  };
-  applyOuterMeta(outer, {
-    passthrough: args.passthrough ?? {},
-    superMcp: args.superMcp,
-    ...(args.materialization ? { materialization: args.materialization } : {}),
-    isError: args.isError,
-  });
-  return outer;
-}
-
 interface TextContentBlock {
   type: "text";
   text: string;
