@@ -5,7 +5,8 @@
  * runs as a separate Node child process spawned by the desktop, so it has its
  * own fs surface and needs its own gracefulify call.
  *
- * Kill switch: `REBEL_DISABLE_GRACEFUL_FS=1` disables the patch.
+ * Kill switch: `REBEL_DISABLE_GRACEFUL_FS=1` skips patching fs. The
+ * graceful-fs package is still loaded when this module is evaluated.
  *
  * Failure handling: stash on `globalThis.__REBEL_BOOTSTRAP_LEAF_ERROR__` so
  * any future observability layer can surface it. With
@@ -14,19 +15,12 @@
  * See `docs/plans/260428_graceful_fs_emfile_fix.md` Stage 1.
  */
 
-import { createRequire } from "node:module";
+import fs from "node:fs";
+import gracefulFs from "graceful-fs";
 
 if (process.env.REBEL_DISABLE_GRACEFUL_FS !== "1") {
   try {
-    // CommonJS interop — graceful-fs is a CJS package; ESM `import` would work
-    // via default-export interop but createRequire() avoids any tsc/Node ESM
-    // resolution surprises.
-    const requireFn = createRequire(import.meta.url);
-    const gracefulFs = requireFn("graceful-fs") as {
-      gracefulify: (fs: typeof import("node:fs")) => void;
-    };
-    const fs = requireFn("node:fs") as typeof import("node:fs");
-    gracefulFs.gracefulify(fs); // idempotent
+    gracefulFs.gracefulify(fs); // idempotent; patch the real fs object
   } catch (e) {
     const g = globalThis as { __REBEL_BOOTSTRAP_LEAF_ERROR__?: unknown };
     g.__REBEL_BOOTSTRAP_LEAF_ERROR__ = {

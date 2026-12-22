@@ -1,29 +1,10 @@
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import { dirname } from "node:path";
-import { createRequire } from "node:module";
+import properLockfile from "proper-lockfile";
 import { getLogger } from "../logging.js";
 
 const logger = getLogger();
-
-// proper-lockfile is a CJS package; load via createRequire to avoid ESM
-// interop surprises (mirrors the installGracefulFs pattern).
-const requireFn = createRequire(import.meta.url);
-interface ProperLockfile {
-  lock: (
-    file: string,
-    options: {
-      stale?: number;
-      update?: number;
-      retries?:
-        | number
-        | { retries: number; minTimeout?: number; maxTimeout?: number; factor?: number; randomize?: boolean };
-      realpath?: boolean;
-      onCompromised?: (err: Error) => void;
-    },
-  ) => Promise<() => Promise<void>>;
-}
-const properLockfile = requireFn("proper-lockfile") as ProperLockfile;
 
 const DEFAULT_STALE_MS = 90_000;
 const DEFAULT_UPDATE_MS = 5_000;
