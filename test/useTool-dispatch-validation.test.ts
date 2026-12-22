@@ -108,6 +108,35 @@ async function catchDispatchArgValidation(promise: Promise<unknown>) {
 }
 
 describe("useTool dispatch-level validation", () => {
+  it.each([
+    { updates: 'v-12345678' },
+    { unrelated: 42 },
+    { updates: 'v-outer', args: { updates: 'v-inner' } },
+  ])('refuses unknown wrapper keys without calling the connector: %j', async extra => {
+    const { mockRegistry, mockCatalog, mockValidator, mockClient } = createMocks({
+      schema: { type: 'object', properties: { updates: { type: 'string' } } },
+    });
+    const input = { package_id: 'pkg1', tool_id: 'tool1', args: {}, ...extra };
+    await expect(handleUseTool(input, mockRegistry, mockCatalog, mockValidator)).rejects.toMatchObject({
+      code: ERROR_CODES.ARG_VALIDATION_FAILED,
+      message: expect.stringContaining('inside "args"'),
+    });
+    await expect(handleUseTool(input, mockRegistry, mockCatalog, mockValidator)).rejects.toMatchObject({
+      message: expect.stringContaining('updates' in extra ? 'declared in the target tool' : 'unrelated'),
+    });
+    expect(mockClient.callTool).not.toHaveBeenCalled();
+  });
+
+  it('dispatches correctly nested arguments unchanged and accepts every host field', async () => {
+    const { mockRegistry, mockCatalog, mockValidator, mockClient } = createMocks();
+    const args = { updates: 'v-inner', unrelated: 42 };
+    await handleUseTool({ package_id: 'pkg1', tool_id: 'tool1', args,
+      _rebel_staged: false, _rebel_staged_id: 'staged-id', _rebel_staged_message: 'held', _rebel_attempt_scope: 'turn1',
+      _rebel_meeting_dispatch_capability: '',
+    }, mockRegistry, mockCatalog, mockValidator);
+    expect(mockClient.callTool).toHaveBeenCalledWith('tool1', args);
+  });
+
   it("rejects a non-object use_tool input with coded recovery guidance", async () => {
     const { mockRegistry, mockCatalog, mockValidator } = createMocks();
 

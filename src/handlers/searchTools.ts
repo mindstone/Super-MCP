@@ -8,19 +8,11 @@ import { buildToolInfos, listUnavailablePackages } from "../catalogFormatters.js
 import { computeSecurityAnnotation, extractRawToolId } from "./annotateToolSecurity.js";
 import { getLogger } from "../logging.js";
 import { coerceStringifiedJson, coerceStringifiedNumber } from "../utils/normalizeInput.js";
-// @ts-expect-error - wink-bm25-text-search doesn't have type definitions
 import bm25Constructor from "wink-bm25-text-search";
 
 const logger = getLogger();
 
-interface BM25Engine {
-  defineConfig: (config: { fldWeights: Record<string, number> }) => void;
-  definePrepTasks: (tasks: Array<(text: string) => string[]>) => void;
-  addDoc: (doc: Record<string, string>, id: string) => void;
-  consolidate: () => void;
-  search: (query: string, limit?: number) => Array<[string, number]>;
-  reset: () => void;
-}
+type BM25Engine = ReturnType<typeof bm25Constructor>;
 
 export interface SearchToolsInput {
   query: string;
@@ -79,7 +71,7 @@ async function buildBM25Index(
   buildBM25DedupWaiters = 0;
 
   buildBM25Promise = (async () => {
-    const engine = (bm25Constructor as () => BM25Engine)();
+    const engine = bm25Constructor();
     engine.defineConfig({ fldWeights: { name: 3, summary: 2, params: 1 } });
     engine.definePrepTasks([tokenize]);
 

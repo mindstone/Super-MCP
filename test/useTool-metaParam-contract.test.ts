@@ -1,3 +1,4 @@
+import { parseUseToolInput } from '../src/handlers/useToolInput.js';
 import { describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import {
@@ -61,9 +62,14 @@ describe("appendErrorAdvice for downstream errors", () => {
  * handlers/useToolInput.ts. Host-internal fields are never model-facing meta-params.
  */
 const ENVELOPE_STRUCTURAL_KEYS = ["package_id", "tool_id", "args"] as const;
-const HOST_INTERNAL_KEYS = ["_rebel_staged", "_rebel_staged_message", "_rebel_attempt_scope"] as const;
+const HOST_INTERNAL_KEYS = ["_rebel_staged", "_rebel_staged_id", "_rebel_staged_message", "_rebel_attempt_scope", "_rebel_meeting_dispatch_capability"] as const;
 
 describe("use_tool meta-param SSOT contract", () => {
+  it.each([...USE_TOOL_META_PARAMS, ...HOST_INTERNAL_KEYS])('accepts supported envelope field %s', field => {
+    expect(parseUseToolInput({ package_id: 'pkg1', tool_id: 'tool1', args: {}, [field]: 'host-value' }))
+      .toHaveProperty(field, 'host-value');
+  });
+
   it("classifies every UseToolInput field, and the meta ones are exactly the SSOT", () => {
     // USE_TOOL_INPUT_FIELD_CLASSIFICATION is typed `Record<keyof UseToolInput, ...>`,
     // so a new field on UseToolInput fails `npm run build` until it is classified; this

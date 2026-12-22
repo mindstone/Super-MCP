@@ -14,6 +14,7 @@ import {
 
 type UseToolHandlerInput = UseToolInput & {
   _rebel_staged?: boolean;
+  _rebel_staged_id?: string;
   _rebel_staged_message?: string;
   /**
    * Host-supplied attempt scope: an opaque id for the context this call belongs
@@ -63,8 +64,13 @@ const useToolEnvelopeSchema = z.object({
   args: z.unknown().optional(),
   ...metaParamShape,
   _rebel_staged: z.unknown().optional(),
+  _rebel_staged_id: z.unknown().optional(),
   _rebel_staged_message: z.unknown().optional(),
   _rebel_attempt_scope: z.unknown().optional(),
+  // Accepted and ignored, never dispatched: MCP's own metadata field echoed by a model (host call context comes
+  // only from the request), and the meeting capability older hosts still send (removed in 4d5f3fc2045).
+  _meta: z.unknown().optional(),
+  _rebel_meeting_dispatch_capability: z.unknown().optional(),
 }).passthrough();
 
 function getValueKind(value: unknown): string {
@@ -238,7 +244,7 @@ function rejectMisplacedMetaParams(input: {
   }
 }
 
-export function parseUseToolInput(input: unknown): UseToolHandlerInput {
+export function parseUseToolInput(input: unknown, toolProperties?: (input: Record<string, unknown>) => Record<string, unknown> | undefined): UseToolHandlerInput {
   const envelope = useToolEnvelopeSchema.safeParse(input);
   if (!envelope.success) {
     throwDispatchArgValidation(
@@ -252,6 +258,18 @@ export function parseUseToolInput(input: unknown): UseToolHandlerInput {
   }
 
   const parsed = envelope.data;
+  const unknown = Object.keys(parsed).filter(key => !Object.hasOwn(useToolEnvelopeSchema.shape, key));
+  if (unknown.length) {
+    const properties = toolProperties?.(parsed);
+    const declared = unknown.filter(key => properties && Object.hasOwn(properties, key));
+    throwDispatchArgValidation(
+      `Argument validation failed for tool '${String(parsed.tool_id)}'. Unknown use_tool wrapper keys: ${unknown.map(key => JSON.stringify(key)).join(', ')}. ` +
+        `The tool's own arguments belong inside "args"; retry with the correct nesting. ` +
+        (declared.length ? `These keys are declared in the target tool's input schema: ${declared.join(', ')}. ` : '') + RECOVERY_GUIDANCE,
+      { field: 'input', expected: 'declared use_tool envelope fields only', got: unknown.join(', '),
+        package_id: parsed.package_id, tool_id: parsed.tool_id, provided_args: getProvidedArgs(parsed.args) },
+    );
+  }
 
   if (isContinuationCall(parsed)) {
     return parsed as UseToolHandlerInput;

@@ -1486,6 +1486,7 @@ export async function handleUseTool(...params: Parameters<typeof handleUseToolIm
 async function handleUseToolImpl(
   input: UseToolInput & {
     _rebel_staged?: boolean;
+    _rebel_staged_id?: string;
     _rebel_staged_message?: string;
     _rebel_attempt_scope?: string;
   },
@@ -1515,11 +1516,18 @@ async function handleUseToolImpl(
     });
   }
 
-  input = parseUseToolInput(input);
+  input = parseUseToolInput(input, envelope => {
+    const id = typeof envelope.tool_id === 'string' ? envelope.tool_id.replace(/^mcp__/, '') : '';
+    const split = id.indexOf('__');
+    const packageId = typeof envelope.package_id === 'string' ? envelope.package_id : split >= 0 ? id.slice(0, split) : '';
+    const toolId = id.startsWith(`${packageId}__`) ? id.slice(packageId.length + 2) : id;
+    return catalog.getTool(packageId, toolId)?.tool.inputSchema?.properties;
+  });
 
   // Continuation: retrieve cached truncated result (before any validation/security)
   const {
     _rebel_staged: _,
+    _rebel_staged_id: _stagedId,
     _rebel_staged_message: __,
     _rebel_attempt_scope: ___,
     ...cleanForContinuation
@@ -1560,6 +1568,7 @@ async function handleUseToolImpl(
   // Strip rebel-internal flags so they never leak to downstream tool handlers
   const {
     _rebel_staged,
+    _rebel_staged_id,
     _rebel_staged_message,
     _rebel_attempt_scope,
     ...cleanInput
