@@ -425,6 +425,7 @@ export type PermanentConnectFailureClass =
   | 'executable_not_found'
   | 'permission_denied'
   | 'invalid_configuration'
+  | 'install_failed'
   | 'unknown';
 
 /**
@@ -436,7 +437,9 @@ export type ConnectOutcome =
   | { kind: 'auth_required'; client: McpClient; error: unknown }
   | { kind: 'setup_incomplete'; reason: SetupIncompleteReason }
   | { kind: 'transient_failure'; failureClass: TransientConnectFailureClass; error: unknown }
-  | { kind: 'permanent_failure'; failureClass: PermanentConnectFailureClass; error: unknown };
+  | { kind: 'permanent_failure'; failureClass: PermanentConnectFailureClass; error: unknown }
+  /** The connector's program is being installed first (FOX-20945); the registry says when it is done. */
+  | { kind: 'installing' };
 
 export interface AuthManager {
   beginAuth(packageId: string, config: AuthConfig): Promise<BeginAuthOutput>;

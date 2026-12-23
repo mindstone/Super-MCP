@@ -308,6 +308,25 @@ export class Catalog implements CatalogView {
     return generation;
   }
 
+  /**
+   * The connector's program is being installed (FOX-20945): it shows as starting, not as failed, and is looked at
+   * again when the install ends, or at `recheckAt` at the latest.
+   */
+  markInstalling(packageId: string, generation: number, recheckAt: number): void {
+    const cached = this.cache.get(packageId);
+    if (!cached || generation !== this.configurationGeneration) return;
+    if (cached.status !== "connecting") {
+      const previous = cached.status;
+      cached.status = "connecting";
+      cached.lastError = undefined;
+      cached.failureClass = undefined;
+      cached.nextAuthProbeAt = null;
+      this.logStateTransition(packageId, previous, "connecting", "installing", cached);
+    }
+    cached.nextRetryAt = recheckAt;
+    this.updateGlobalEtag();
+  }
+
   finishRefreshWithoutChange(packageId: string, generation: number): void {
     const cached = this.cache.get(packageId);
     if (!cached || cached.generation !== generation) return;
@@ -805,9 +824,11 @@ export class Catalog implements CatalogView {
       };
     }
     if (cached.status === "connecting") {
+      // A package that is installing has a recheck time; any other is due now.
+      const retryAt = cached.nextRetryAt ?? now;
       return {
-        retryAt: now,
-        retryInMs: 0,
+        retryAt,
+        retryInMs: Math.max(0, retryAt - now),
         schedule: "transient_backoff",
       };
     }

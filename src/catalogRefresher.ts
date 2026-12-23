@@ -16,6 +16,13 @@ import { getLogger } from "./logging.js";
 import { SharedWait } from "./clients/requestQueueProgress.js";
 import type { ChildToolCallContext } from "./fileReadProtocol.js";
 import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { NPX_INSTALL_BUDGET_MS } from "./clients/npxInstallGuard.js";
+
+/**
+ * While a connector's program installs, the catalog shows it connecting and waits for the registry's
+ * `install_settled`; this is only the fallback, should that never come.
+ */
+const INSTALL_RECHECK_MS = NPX_INSTALL_BUDGET_MS + 15_000;
 
 const logger = getLogger();
 
@@ -341,6 +348,11 @@ export class CatalogRefresher {
       if (outcome.kind === "transient_failure") {
         return { status: "not_ready", reason: outcome.error instanceof ProbeBusyError ? "client_busy" : "connect_failed" };
       }
+      if (outcome.kind === "installing") {
+        this.catalog.markInstalling(packageId, generation, this.now() + INSTALL_RECHECK_MS);
+        // Still being set up, as for any refresh in progress: callers keep waiting, within their own deadline.
+        return { status: "not_ready", reason: "refresh_in_progress" };
+      }
       if (outcome.kind !== "connected") {
         this.commitConnectFailure(packageId, generation, outcome);
         return outcome.kind === "permanent_failure" ? { status: "failed" } : { status: outcome.kind };
@@ -580,13 +592,17 @@ export class CatalogRefresher {
       await (this.registry as PackageRegistry & CatalogRegistrySeam).releaseAfterDiscovery?.(packageId);
       return;
     }
+    if (outcome.kind === "installing") {
+      this.catalog.markInstalling(packageId, generation, this.now() + INSTALL_RECHECK_MS);
+      return;
+    }
     this.commitConnectFailure(packageId, generation, outcome);
   }
 
   private commitConnectFailure(
     packageId: string,
     generation: number,
-    outcome: Exclude<ConnectOutcome, { kind: "connected" }>,
+    outcome: Exclude<ConnectOutcome, { kind: "connected" } | { kind: "installing" }>,
   ): void {
     if (outcome.kind === "auth_required") {
       this.catalog.commitFailure(packageId, generation, {
@@ -754,6 +770,12 @@ export class CatalogRefresher {
   }
 
   private handleRegistryEvent(event: RegistryLifecycleEvent): void {
+    if (event.type === "install_settled") {
+      // Queued even behind a refresh in flight: the install's result must be picked up, not lost.
+      this.enqueue(event.packageId, { forceReconnect: false, reason: "registry" });
+      this.drainQueue();
+      return;
+    }
     if (event.type === "auth_outcome" && event.outcome !== "authenticated") return;
     if (
       event.type === "client_evicted" &&

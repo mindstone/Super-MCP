@@ -31,6 +31,7 @@ import { SecurityPolicy, SecurityConfig, setSecurityPolicy } from "./security.js
 import { assertNotSafetyDisabled } from "./safetyDisabledTools.js";
 import { NeverSentError, RegistryClosedError } from "./dispatchErrors.js";
 import { connectorCommandLabel, connectorUrlLabel } from "./connectorLabels.js";
+import { NpxInstallError, NpxInstallGuard, npxInstallTarget, type NpxInstallTarget } from "./clients/npxInstallGuard.js";
 
 export { RegistryClosedError };
 
@@ -63,7 +64,9 @@ export type RegistryLifecycleEvent =
       type: "auth_outcome";
       packageId: string;
       outcome: "auth_required" | "authenticated";
-    };
+    }
+  /** An install the catalog was told about (`installing`) has ended, either way: refresh the package now. */
+  | { type: "install_settled"; packageId: string };
 
 function registryConnectTimeoutMs(): number {
   const raw = process.env.SUPER_MCP_CONNECT_TIMEOUT_MS;
@@ -192,6 +195,7 @@ function errorFromConnectOutcome(outcome: ConnectOutcome): unknown {
   if (outcome.kind === "setup_incomplete") {
     return new Error(`Package setup is incomplete: ${outcome.reason}`);
   }
+  if (outcome.kind === "installing") return new Error("Package is still being installed");
   return new Error("Unexpected successful connect outcome");
 }
 
@@ -542,9 +546,56 @@ export class PackageRegistry {
   private closingWatchers: Map<string, Set<(waiting: boolean) => void>> = new Map();
   private closingBehindCalls: Set<string> = new Set();
 
-  constructor(config: SuperMcpConfig) {
+  /** Installs `npx -y` connectors before they start, outside the connect time limit (FOX-20945). */
+  private readonly npxInstalls: NpxInstallGuard;
+  private readonly watchedInstalls = new Set<string>();
+
+  constructor(config: SuperMcpConfig, options: { npxInstalls?: NpxInstallGuard } = {}) {
     this.config = config;
     this.packages = this.normalizeConfig(config);
+    this.npxInstalls = options.npxInstalls ?? new NpxInstallGuard();
+    this.npxInstalls.onLateReady((key) => {
+      for (const pkg of this.packages) {
+        const target = this.npxInstallTargetFor(pkg);
+        if (target && this.npxInstalls.key(target) === key) {
+          this.emitLifecycle({ type: "install_settled", packageId: pkg.id });
+        }
+      }
+    });
+  }
+
+  private npxInstallTargetFor(config: PackageConfig): NpxInstallTarget | null {
+    if (config.transport !== "stdio" || this.isPackageHomed(config.id)) return null;
+    return npxInstallTarget(config);
+  }
+
+  /**
+   * Catalog discovery never waits for an install: it learns `installing`, and `install_settled` when it ends. A failed
+   * install stays failed, with its one clear message, until the person reconnects (`forceReconnect`) or the
+   * configuration changes: no retry loop.
+   */
+  private npxInstallGate(packageId: string, config: PackageConfig, forceReconnect: boolean): ConnectOutcome | null {
+    const target = this.npxInstallTargetFor(config);
+    if (!target) return null;
+    if (forceReconnect) this.npxInstalls.forget(target);
+    const state = this.npxInstalls.state(target);
+    if (state === "ready" || state === "unguarded") return null;
+    if (state === "failed") {
+      return {
+        kind: "permanent_failure",
+        failureClass: "install_failed",
+        error: this.npxInstalls.failure(target) ?? new NpxInstallError("repair_failed"),
+      };
+    }
+    const key = `${packageId}\0${this.npxInstalls.key(target)}`;
+    if (!this.watchedInstalls.has(key)) {
+      this.watchedInstalls.add(key);
+      this.npxInstalls.ensure(target).catch(() => undefined).finally(() => {
+        this.watchedInstalls.delete(key);
+        if (!this.terminal) this.emitLifecycle({ type: "install_settled", packageId });
+      });
+    }
+    return { kind: "installing" };
   }
 
   private assertAdmissionOpen(packageId?: string): void {
@@ -1784,6 +1835,10 @@ export class PackageRegistry {
       await this.tellWhileClosing(packageId, options.waiting, () => this.evictClient(packageId, "explicit"));
       if (this.terminal) return this.terminalConnectOutcome(packageId);
     }
+    if (!this.clients.has(packageId) && !this.clientPromises.has(packageId)) {
+      const installing = this.npxInstallGate(packageId, config, options.forceReconnect === true);
+      if (installing) return installing;
+    }
 
     try {
       if (options.forProbe && this.evictionPromises.has(packageId)) throw new ProbeBusyError(packageId);
@@ -2586,6 +2641,18 @@ export class PackageRegistry {
     const setupReason = this.setupBlockReason(packageId);
     if (setupReason) {
       return { kind: "setup_incomplete", reason: setupReason };
+    }
+
+    // A tool call may get here before discovery has installed the program: it waits for the install (shared with
+    // discovery's), which has its own budget, and the connect time limit starts after it.
+    const npxTarget = this.npxInstallTargetFor(config);
+    if (npxTarget) {
+      try {
+        await this.npxInstalls.ensure(npxTarget);
+      } catch (error) {
+        return { kind: "permanent_failure", failureClass: "install_failed", error };
+      }
+      this.assertAdmissionOpen(packageId);
     }
 
     const home = this.config.packageHomes?.[packageId];
