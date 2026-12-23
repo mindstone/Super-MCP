@@ -12,7 +12,7 @@ import { handleReadResource } from "../src/handlers/readResource.js";
 import { handleBulkExport } from "../src/handlers/bulkExport.js";
 import { SecurityPolicy, setSecurityPolicy } from "../src/security.js";
 import { startServer } from "../src/server.js";
-import type { McpClient, PackageConfig } from "../src/types.js";
+import { ERROR_CODES, type McpClient, type PackageConfig } from "../src/types.js";
 
 const logger = vi.hoisted(() => ({
   setLevel: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn(),
@@ -148,6 +148,26 @@ describe("wrapped OAuth errors at the server logging boundary", () => {
       tool_name: "use_tool", error: "invalid_scope",
     });
     expectSafeLogs();
+  });
+
+  it.each([true, false])("keeps the downstream error in the reply and limits app logs (appOutput=%s)", async appOutput => {
+    vi.mocked(registry.callTool).mockRejectedValue(new Error(SENTINEL));
+    const callTool = handlers.get(CallToolRequestSchema)!;
+    await expect(callTool({
+      params: {
+        name: "use_tool",
+        arguments: { package_id: config.id, tool_id: tool.name, args: {} },
+        ...(appOutput ? { _meta: { "rebel/appOutput": true } } : {}),
+      },
+    }, { signal: new AbortController().signal, sendRequest: vi.fn() })).rejects.toMatchObject({
+      code: ERROR_CODES.DOWNSTREAM_ERROR,
+      message: expect.stringContaining(SENTINEL),
+      data: { original_error: SENTINEL },
+    });
+    expect(logger.error).toHaveBeenCalledWith("Tool execution failed", {
+      tool_name: "use_tool", error: appOutput ? "app_tool_failure" : expect.stringContaining(SENTINEL),
+    });
+    if (appOutput) expectSafeLogs();
   });
 
   it("preserves bulk export failure diagnostics while redacting wrapped OAuth logs", async () => {

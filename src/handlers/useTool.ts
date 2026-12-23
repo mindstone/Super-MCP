@@ -540,6 +540,8 @@ export interface UseToolCallContext {
   callerAutomation?: CallerAutomation;
   inboxFilingCall?: string;
   callerIsHeadless?: boolean;
+  /** An app's call: the answer comes inline or is refused, never saved to a file or kept for continuation. */
+  appOutput?: true;
 }
 
 function stripAutomationCreationAttribution(args: Record<string, unknown>): Record<string, unknown> {
@@ -2243,6 +2245,9 @@ async function handleUseToolImpl(
     const materializedReply = (
       matResult: NonNullable<Awaited<ReturnType<typeof materializeOutput>>>,
       images: ReturnType<typeof extractImageContentBlocks>,
+      passthrough: OuterPassthroughMeta = innerPassthrough,
+      // False when the reply refuses the answer: then nothing taken from the answer goes with it.
+      carriesAnswer = true,
     ): UseToolOuter => {
       // Forward connector tool annotations into materialized response
       if (cachedTool?.tool?.annotations) {
@@ -2272,13 +2277,13 @@ async function handleUseToolImpl(
           ...images,
         ],
         isError: downstreamIsError,
-        passthrough: innerPassthrough,
+        passthrough,
         superMcp: {
           packageId: package_id,
           toolId: tool_id,
           durationMs: duration,
-          ...(recoveryEvidenceV1 ? { recoveryEvidenceV1 } : {}),
-          ...(progressDigestV1 ? { progressDigestV1 } : {}),
+          ...(carriesAnswer && recoveryEvidenceV1 ? { recoveryEvidenceV1 } : {}),
+          ...(carriesAnswer && progressDigestV1 ? { progressDigestV1 } : {}),
           outputChars: envelopeJson.length,
           ...(normalisations.length > 0 ? { normalisations: [...normalisations] } : {}),
           ...(packageResolution ? { packageResolution } : {}),
@@ -2288,7 +2293,25 @@ async function handleUseToolImpl(
       });
     };
 
-    if (materializationLimit !== undefined && process.env.REBEL_WORKSPACE_PATH) {
+    // An app's answer that will not fit inline is refused with nothing saved or cached: apps can't read files or continue a result.
+    const appOutputRefused = (size: number, hasImages = false): UseToolOuter => {
+      logger.warn("App tool output refused: over the app's limit", { package_id, tool_id, size, has_images: hasImages });
+      return materializedReply({
+        package_id,
+        tool_id,
+        args_used: args,
+        result: { status: "oversized_output", size_chars: size, message: "The result is larger than the app can take inline, so it was not returned or saved." },
+        telemetry: { duration_ms: duration, status: "ok" },
+      }, [], {}, false);
+    };
+    if (context?.appOutput === true) {
+      // Judged in UTF-8 bytes, as the app host judges it; image data is never inline for an app.
+      const size = Buffer.byteLength(JSON.stringify(toolResult) ?? "", "utf8");
+      const hasImages = !downstreamIsError && extractImageContentBlocks(toolResult).length > 0;
+      if (hasImages || (effectiveLimit !== undefined && size > effectiveLimit)) return appOutputRefused(size, hasImages);
+    }
+
+    if (context?.appOutput !== true && materializationLimit !== undefined && process.env.REBEL_WORKSPACE_PATH) {
       try {
         const matResult = await materializeOutput(
           package_id,
@@ -2413,6 +2436,7 @@ async function handleUseToolImpl(
     // instead. Judged by the same threshold as the placeholder, so a result that
     // is returned whole today (e.g. an app's large budget) stays whole.
     if (
+      context?.appOutput !== true &&
       effectiveLimit !== undefined &&
       materializationLimit !== undefined &&
       outputJson.length > safetyNetThreshold &&
@@ -2446,6 +2470,7 @@ async function handleUseToolImpl(
     }
 
     if (effectiveLimit !== undefined && outputJson.length > safetyNetThreshold) {
+      if (context?.appOutput === true) return appOutputRefused(outputJson.length);
       const originalOutputLength = outputJson.length;
 
       // If wasTruncated already cached the full untruncated output, reuse that result_id

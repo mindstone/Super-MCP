@@ -1033,6 +1033,7 @@ Use detail="lite" for lightweight browsing (names + descriptions only), or detai
 
     server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       const { name, arguments: args } = request.params;
+      const appOutput = name === "use_tool" && request.params._meta?.['rebel/appOutput'] === true;
       const dispatchFacts: UseToolDispatchFacts = {};
       const evidence = { started: false };
 
@@ -1062,6 +1063,8 @@ Use detail="lite" for lightweight browsing (names + descriptions only), or detai
                   ? request.params._meta['rebel/inboxFilingCall'] : undefined,
                 callerIsHeadless: typeof request.params._meta?.['rebel/callerIsHeadless'] === 'boolean'
                   ? request.params._meta['rebel/callerIsHeadless'] : undefined,
+                // Chooses how an app's answer returns (inline, or refused when too big); it grants no access.
+                ...(appOutput ? { appOutput: true as const } : {}),
                 dispatch: { ...captureToolDispatch(server.getClientCapabilities()?.experimental?.['files/readAuthority'], request.params._meta, extra), connectorDispatch: evidence }, dispatchFacts });
 
           case "use_tools":
@@ -1116,7 +1119,7 @@ Use detail="lite" for lightweight browsing (names + descriptions only), or detai
       } catch (error) {
         logger.error("Tool execution failed", {
           tool_name: name,
-          error: oauthErrorLogText(error, formatError(error)),
+          error: oauthErrorLogText(error, appOutput ? "app_tool_failure" : formatError(error)),
         });
 
         // Added after redaction, which cannot then rewrite it. Only use_tool resolves a package to label.
