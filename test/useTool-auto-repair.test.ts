@@ -861,4 +861,20 @@ describe("Actions guidance save availability", () => {
     });
     expect(mockClient.callTool).toHaveBeenCalledWith(toolId, { ...args, rebel_guidance_session_id: "host-run" });
   });
+
+  it.each([
+    { callerSessionId: "host-run", callerIsHeadless: false, expectedSessionId: "host-run" },
+    { callerSessionId: "host-run", callerIsHeadless: true, expectedSessionId: undefined },
+    { callerSessionId: "meeting-analysis-1", callerIsHeadless: undefined, expectedSessionId: undefined },
+    { callerSessionId: undefined, callerIsHeadless: false, expectedSessionId: undefined },
+  ])("uses the host session for a guidance get only in chat ($callerSessionId, headless: $callerIsHeadless)", async ({ callerSessionId, callerIsHeadless, expectedSessionId }) => {
+    const toolId = "rebel_actions_guidance_get";
+    const schema = { type: "object", properties: { rebel_guidance_session_id: { type: "string" } } };
+    const { mockRegistry, mockCatalog, validator, mockClient } = createMocks(schema, { packageId: "RebelInbox", toolIds: [toolId] });
+    const result = await handleUseTool({
+      package_id: "RebelInbox", tool_id: toolId, args: { rebel_guidance_session_id: "model-choice" },
+    }, mockRegistry, mockCatalog, validator, { callerSessionId, callerIsHeadless });
+    expect(result.isError).toBe(false);
+    expect(mockClient.callTool).toHaveBeenCalledWith(toolId, { rebel_guidance_session_id: expectedSessionId });
+  });
 });

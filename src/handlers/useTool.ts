@@ -2160,15 +2160,16 @@ async function handleUseToolImpl(
   try {
     const backgroundCaller = context?.callerIsHeadless ??
       Boolean(context?.callerAutomation || context?.callerSessionId?.startsWith('meeting-analysis-'));
-    if (package_id === 'RebelInbox' && /^(?:RebelInbox__)?rebel_actions_guidance_update$/.test(tool_id)) {
-      if (backgroundCaller) {
+    const guidanceAction = /^(?:RebelInbox__)?rebel_actions_guidance_(get|update)$/.exec(tool_id)?.[1];
+    if (package_id === 'RebelInbox' && guidanceAction) {
+      if (guidanceAction === 'update' && backgroundCaller) {
         return {
           isError: true,
           content: [{ type: 'text', text: 'Actions guidance can be saved from a conversation with the person.' }],
         };
       }
       // Only host metadata can identify the conversation whose review is used.
-      args = { ...args, rebel_guidance_session_id: context?.callerSessionId };
+      args = { ...args, rebel_guidance_session_id: backgroundCaller ? undefined : context?.callerSessionId };
     }
     // Attribute the final payload, after every argument repair and tool/package
     // resolution. Missing host context also removes any model-selected run id.
@@ -2203,7 +2204,8 @@ async function handleUseToolImpl(
     // close). Replaces the separate `getClient` + `client.callTool` seam.
     const dispatch = context?.dispatch ?? { kind: "standalone" as const };
     // Updates carry the filing context too; only the regex above stamps attribution.
-    const inboxFilingContext = inboxFilingTool || tool_id === 'rebel_inbox_update' || tool_id === 'RebelInbox__rebel_inbox_update';
+    const inboxFilingContext = inboxFilingTool || guidanceAction === 'update'
+      || tool_id === 'rebel_inbox_update' || tool_id === 'RebelInbox__rebel_inbox_update';
     const connectorDispatch = package_id === 'RebelInbox' && inboxFilingContext && context?.inboxFilingCall
       ? { ...dispatch, inboxFilingCall: context.inboxFilingCall }
       : dispatch;
