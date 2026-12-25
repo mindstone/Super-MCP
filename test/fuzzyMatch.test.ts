@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { findBestMatch } from "../src/utils/fuzzyMatch.js";
+import { findBestMatch, findNearIdenticalValue } from "../src/utils/fuzzyMatch.js";
 
 describe("findBestMatch", () => {
   it.each([
@@ -73,5 +73,28 @@ describe("findBestMatch", () => {
   it("keeps the distance cap of three when the names are long enough", () => {
     expect(findBestMatch("abcdefgh", ["abcdeXYZ"])).toBe("abcdeXYZ");
     expect(findBestMatch("abcdefghij", ["abcdefWXYZ"])).toBeNull();
+  });
+});
+
+describe("findNearIdenticalValue", () => {
+  it.each([
+    ["customer_tem", ["owner", "customer_team"], "customer_team"],
+    ["customer_teaam", ["owner", "customer_team"], "customer_team"],
+    ["In Progress", ["open", "in_progress"], "in_progress"],
+    ["Urgent", ["urgent", "low"], "urgent"],
+    ["customer_tem", [...Array.from({ length: 200 }, (_, i) => `metric_${i}`), "customer_team"], "customer_team"],
+  ])("offers the same value with a small slip: %s", (rejected, allowed, expected) => {
+    expect(findNearIdenticalValue(rejected, allowed)).toBe(expected);
+  });
+
+  it.each([
+    ["inactive", ["active"]], ["not_urgent", ["urgent"]], ["unassigned", ["assigned"]],
+    ["is_closed", ["is_open"]], ["read_only", ["write_only"]], ["modified_at", ["created_at"]],
+    ["is_sync", ["is_async"]], ["contact", ["contract"]], ["2024", ["2023"]],
+    ["metric_01", ["metric_011"]], ["price_lt", ["price_lte"]], ["-created_at", ["created_at"]], ["12", [1, 2, 12]],
+    ["customer_tem", ["customer_team", "customer_term"]], ["OPEN", ["open", "Open"]],
+    ["", ["open"]], ["customer_tem".padEnd(200, "x"), ["customer_team".padEnd(201, "x")]],
+  ])("offers nothing for a different, numeric or ambiguous value: %s", (rejected, allowed) => {
+    expect(findNearIdenticalValue(rejected, allowed)).toBeNull();
   });
 });

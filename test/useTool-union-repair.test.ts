@@ -596,3 +596,48 @@ describe("union rejection repair tickets", () => {
     } finally { warn.mockRestore(); }
   });
 });
+
+describe("enum presentation", () => {
+  const list = (values: unknown[]) => ({ type: "object", properties: { fields: { type: "array", items: { enum: values } } } });
+
+  it("adds the hint beside an unchanged message and ticket", async () => {
+    const { error, ticket, message } = await failure(list(["owner", "customer_team"]), { fields: ["customer_tem"] });
+    const prose = "Enum violations: fields.0 (allowed owner, customer_team, got customer_tem).";
+    expect(message).toBe(`Argument validation failed for tool 'union' in package 'fixture'. ${prose}`);
+    expect(ticket.enum_violations).toEqual([{ field: "fields.0", allowed: ["owner", "customer_team"], got: "customer_tem" }]);
+    expect(ticket.did_you_mean).toEqual({});
+    expect(error.data.enum_presentation).toEqual({
+      prose, entries: [{ allowed: ["owner", "customer_team"], got: "customer_tem", suggestion: "customer_team" }],
+    });
+  });
+  it("does not suggest a value the array already has, or one value twice", async () => {
+    const schema = list(["owner", "customer_team"]);
+    const present = await failure(schema, { fields: ["customer_team", "customer_tem"] });
+    expect(present.error.data.enum_presentation.entries).toEqual([{ allowed: ["owner", "customer_team"], got: "customer_tem" }]);
+    const twice = await failure(schema, { fields: ["customer_tem", "customer_teaam"] });
+    expect(twice.error.data.enum_presentation.entries).toEqual([
+      { allowed: ["owner", "customer_team"], got: "customer_tem", suggestion: "customer_team" },
+      { allowed: ["owner", "customer_team"], got: "customer_teaam" },
+    ]);
+  });
+  it("marks a constant's submitted value as withheld and offers nothing for it", async () => {
+    const { error } = await failure(fixed, { value: "Fixed" });
+    expect(error.data.enum_presentation).toEqual({ prose: "Enum violations: value (allowed fixed).", entries: [{ allowed: ["fixed"] }] });
+  });
+  it("still matches the message on the attempt that says to stop, and beside a misplaced parameter", async () => {
+    const scope = `enum-stop-${++sequence}`;
+    const attempts = [];
+    for (let i = 0; i < 3; i++) attempts.push(await failure(list(["open"]), { fields: ["shut"] }, { scope }));
+    const { error, message } = attempts[2];
+    expect(message).toContain(`${error.data.enum_presentation.prose} These arguments have failed validation several times.`);
+
+    // The declared-twin gate refuses separately from ordinary validation.
+    const twin = await failure({ type: "object", properties: { dryRun: { enum: ["yes"] } }, additionalProperties: true }, { dry_run: "no" });
+    expect(twin.message).toContain("Misplaced use_tool parameters: dry_run.");
+    expect(twin.message).toContain(twin.error.data.enum_presentation.prose);
+  });
+  it("is absent without an enum violation", async () => {
+    const { error } = await failure(overlap, { value: "x" });
+    expect(error.data).not.toHaveProperty("enum_presentation");
+  });
+});

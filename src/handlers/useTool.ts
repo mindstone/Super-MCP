@@ -20,7 +20,7 @@ import { getLogger } from "../logging.js";
 import { oauthErrorLogText } from "../auth/oauthErrorLogging.js";
 import { isAuthLikeError } from "../auth/authLikeVocabulary.js";
 import { assertToolAccess } from "../toolAccess.js";
-import { findBestMatch } from "../utils/fuzzyMatch.js";
+import { findBestMatch, findNearIdenticalValue } from "../utils/fuzzyMatch.js";
 import { projectUnionErrors } from "./unionErrorProjection.js";
 import {
   coerceStringifiedBoolean,
@@ -265,6 +265,8 @@ interface RepairTicket {
 
 // Prose omits submitted const/discriminator values; the serialized ticket retains got.
 const schemaOnlyEnumProse = new WeakSet<object>();
+// The nearly identical allowed value for an enum entry; reaches the host only through enum_presentation.
+const enumValueSuggestions = new WeakMap<object, string>();
 // The description is presentation metadata. The pattern entry stays machine-readable.
 const patternErrorDescriptions = new WeakMap<object, string>();
 
@@ -1019,6 +1021,35 @@ function summarizeMisplacedParams(misplaced: MisplacedParamMap): string[] {
   return sections;
 }
 
+function summarizeEnumViolations(ticket: RepairTicket): string {
+  const details = ticket.enum_violations
+    .map((entry) => `${entry.field} (allowed ${entry.allowed.map(String).join(", ")}${schemaOnlyEnumProse.has(entry) ? "" : `, got ${String(entry.got)}`})`)
+    .join("; ");
+  return `Enum violations: ${details}.`;
+}
+
+/**
+ * What a host needs to re-render the message's enum section with the rejected value first, within its own
+ * length limit. `entries` lines up with `repair_ticket.enum_violations`; `prose` is the section to replace.
+ * The message itself stays unchanged because error reports and analytics read its opening characters.
+ */
+function enumPresentationFor(ticket: RepairTicket) {
+  if (ticket.enum_violations.length === 0) return {};
+  return {
+    enum_presentation: {
+      prose: summarizeEnumViolations(ticket),
+      entries: ticket.enum_violations.map((entry) => {
+        const suggestion = enumValueSuggestions.get(entry);
+        return {
+          allowed: entry.allowed.map(String),
+          ...(schemaOnlyEnumProse.has(entry) ? {} : { got: String(entry.got) }),
+          ...(suggestion !== undefined ? { suggestion } : {}),
+        };
+      }),
+    },
+  };
+}
+
 function summarizeRepairTicket(
   packageId: string,
   toolId: string,
@@ -1044,12 +1075,7 @@ function summarizeRepairTicket(
     sections.push(`Type errors: ${details}.`);
   }
 
-  if (ticket.enum_violations.length > 0) {
-    const details = ticket.enum_violations
-      .map((entry) => `${entry.field} (allowed ${entry.allowed.map(String).join(", ")}${schemaOnlyEnumProse.has(entry) ? "" : `, got ${String(entry.got)}`})`)
-      .join("; ");
-    sections.push(`Enum violations: ${details}.`);
-  }
+  if (ticket.enum_violations.length > 0) sections.push(summarizeEnumViolations(ticket));
 
   if (ticket.format_errors.length > 0) {
     const details = ticket.format_errors
@@ -1299,6 +1325,22 @@ function buildRepairTicket(
   const didYouMean: Record<string, string> = {};
   const displayPath = diagnosticDisplayPath(schema, args);
   let suggestionsRemaining = 16;
+  let enumSuggestionsRemaining = 16;
+  const offeredArrayValues = new Map<string, string>();
+  const suggestEnumValue = (instancePath: string, got: unknown, allowed: unknown[]): string | null => {
+    if (typeof got !== "string" || enumSuggestionsRemaining-- <= 0) return null;
+    const match = findNearIdenticalValue(got, allowed);
+    if (match === null) return null;
+    const parentPath = parseInstancePath(instancePath).slice(0, -1);
+    const parent = parentPath.reduce<unknown>(
+      (value, key) => typeof value === "object" && value !== null ? (value as Record<string, unknown>)[key] : undefined, args);
+    if (!Array.isArray(parent)) return match;
+    // Never advise a value the list already has, or offer one value for two entries.
+    const offerKey = JSON.stringify([parentPath, match]);
+    if (parent.includes(match) || (offeredArrayValues.get(offerKey) ?? instancePath) !== instancePath) return null;
+    offeredArrayValues.set(offerKey, instancePath);
+    return match;
+  };
   const suggest = (key: string, candidates: () => string[]) => suggestionsRemaining-- > 0 ? findBestMatch(key, candidates()) : null;
 
   for (const validationError of validationErrors) {
@@ -1343,12 +1385,14 @@ function buildRepairTicket(
       const allowed = validationError.keyword === "const" ? [validationError.params?.allowedValue] : Array.isArray(validationError.params?.allowedValues)
         ? validationError.params.allowedValues
         : [];
-      enumViolations.push({
-        field,
-        allowed,
-        got: validationError.data,
-      });
-      if (validationError.keyword === "const" || validationError.schemaOnly) schemaOnlyEnumProse.add(enumViolations[enumViolations.length - 1]);
+      const violation = { field, allowed, got: validationError.data };
+      enumViolations.push(violation);
+      if (validationError.keyword === "const" || validationError.schemaOnly) {
+        schemaOnlyEnumProse.add(violation);
+      } else {
+        const suggestion = suggestEnumValue(validationError.instancePath ?? "", violation.got, allowed);
+        if (suggestion !== null) enumValueSuggestions.set(violation, suggestion);
+      }
       failingFields.add(rawField);
       continue;
     }
@@ -1969,6 +2013,7 @@ async function handleUseToolImpl(
         provided_args: sentArgKeys,
         errors: validationResult.errors,
         repair_ticket: repairTicket,
+        ...enumPresentationFor(repairTicket),
       },
     };
   }
@@ -2115,6 +2160,7 @@ async function handleUseToolImpl(
         provided_args: sentArgKeys,
         errors: renameValidationErrors,
         repair_ticket: repairTicket,
+        ...enumPresentationFor(repairTicket),
       },
     };
   }

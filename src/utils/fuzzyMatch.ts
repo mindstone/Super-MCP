@@ -80,3 +80,42 @@ export function findBestMatch(unknownField: string, validFields: string[]): stri
 
   return tied ? null : bestMatch;
 }
+
+/** Case, and whether words are joined by a space, "-" or "_". A leading "-" stays: it can mean descending. */
+function foldValue(value: string): string {
+  return value.toLowerCase().replace(/(?<=[\p{L}\p{N}])[ _-]+(?=[\p{L}\p{N}])/gu, "_");
+}
+
+/** Whether one word is the other plus a single letter that is not its first ("tem" and "team"). */
+function differsByOneInnerLetter(a: string, b: string): boolean {
+  const [shorter, longer] = a.length < b.length ? [a, b] : [b, a];
+  // A one-letter change to a short abbreviation can change its meaning (lt vs lte).
+  if (shorter.length < 3 || longer.length !== shorter.length + 1) return false;
+  let index = 0;
+  while (index < shorter.length && shorter[index] === longer[index]) index++;
+  return index > 0 && /\p{L}/u.test(longer[index]) && shorter.slice(index) === longer.slice(index + 1);
+}
+
+function isOneLetterSlip(a: string, b: string): boolean {
+  const aWords = a.split("_");
+  const bWords = b.split("_");
+  if (aWords.length < 2 || aWords.length !== bWords.length) return false;
+  const changed = aWords.flatMap((word, index) => word === bWords[index] ? [] : [index]);
+  return changed.length === 1 && differsByOneInnerLetter(aWords[changed[0]], bWords[changed[0]]);
+}
+
+/**
+ * The one allowed value that is nearly identical to a rejected one, or null. Far stricter than findBestMatch:
+ * field names can share a word and still be the right guess, but "inactive" and "active", or "2024" and "2023",
+ * are different answers. So a one-letter slip counts only when another whole word matches, and a tie gives nothing.
+ */
+export function findNearIdenticalValue(rejected: string, allowed: readonly unknown[]): string | null {
+  if (!rejected || rejected.length > MAX_SUGGESTION_NAME_LENGTH) return null;
+  const folded = foldValue(rejected);
+  const candidates = [...new Set(allowed)]
+    .filter((value): value is string => typeof value === "string" && value.length <= MAX_SUGGESTION_NAME_LENGTH)
+    .map((value) => ({ value, folded: foldValue(value) }));
+  const sameWords = candidates.filter((candidate) => candidate.folded === folded);
+  const matches = sameWords.length > 0 ? sameWords : candidates.filter((candidate) => isOneLetterSlip(folded, candidate.folded));
+  return matches.length === 1 ? matches[0].value : null;
+}
