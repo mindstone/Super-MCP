@@ -12,7 +12,7 @@ import { formatError } from "../utils/formatError.js";
 import { oauthErrorLogText } from "../auth/oauthErrorLogging.js";
 import { coerceStringifiedBoolean } from "../utils/normalizeInput.js";
 import { getValidator } from "../validator.js";
-import { safetyBlock, safetyBlockMessage } from "../safetyDisabledTools.js";
+import { assertToolAccess } from "../toolAccess.js";
 
 const logger = getLogger();
 const STDIO_AUTH_DELEGATION_TIMEOUT_MS = 60_000;
@@ -118,10 +118,31 @@ function requiredArgsForMessage(tool: AuthDelegationToolCandidate): string[] {
   return required.filter((arg): arg is string => typeof arg === "string");
 }
 
+/** The host's standing Blocks on this connector's sign-in tools, and what to tell the person. */
+export type SignInBlocks = { tools: "every" | readonly string[]; reason: string };
+
+/** Why the chosen sign-in tool may not run: the checks `use_tool` makes, then the person's Blocks. */
+function signInRefusal(
+  registry: PackageRegistry,
+  package_id: string,
+  toolName: string,
+  signInBlocks: SignInBlocks | undefined,
+): string | undefined {
+  try {
+    assertToolAccess(registry, package_id, toolName);
+  } catch (error) {
+    return formatError(error);
+  }
+  return signInBlocks && (signInBlocks.tools === "every" || signInBlocks.tools.includes(toolName))
+    ? signInBlocks.reason
+    : undefined;
+}
+
 async function handleAuthenticateCore(
   input: { package_id: string; wait_for_completion?: boolean; force?: boolean },
   registry: PackageRegistry,
-  catalog: Catalog
+  catalog: Catalog,
+  signInBlocks: SignInBlocks | undefined,
 ): Promise<any> {
   let { package_id, wait_for_completion = true, force = false } = input;
 
@@ -211,21 +232,10 @@ async function handleAuthenticateCore(
       }
 
       if (authTool) {
-        const block = safetyBlock(pkg, authTool.name, {});
-        if (block !== undefined) {
-          logger.warn("Blocked attempt to use safety-disabled tool", { package_id, tool_id: authTool.name, catalog_id: pkg.catalogId, blocked_reason: block.reason });
+        const refusal = signInRefusal(registry, package_id, authTool.name, signInBlocks);
+        if (refusal !== undefined) {
           return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify({
-                  package_id,
-                  status: "error",
-                  error: safetyBlockMessage(package_id, authTool.name, block),
-                  delegated_tool: authTool.name,
-                }, null, 2),
-              },
-            ],
+            content: [{ type: "text", text: JSON.stringify({ package_id, status: "error", error: refusal }, null, 2) }],
             isError: true,
           };
         }
@@ -1348,8 +1358,9 @@ export async function handleAuthenticate(
   registry: PackageRegistry,
   catalog: Catalog,
   catalogRefresher?: CatalogRefreshController,
+  signInBlocks?: SignInBlocks,
 ): Promise<any> {
-  const result = await handleAuthenticateCore(input, registry, catalog);
+  const result = await handleAuthenticateCore(input, registry, catalog, signInBlocks);
   if (isSuccessfulAuthenticationResult(result)) {
     const lifecycleRegistry = registry as PackageRegistry & {
       notifyAuthOutcome?: (

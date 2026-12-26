@@ -137,6 +137,8 @@ function readCallerAutomation(value: unknown): CallerAutomation | undefined {
   return { automationId, automationName, ...(parsedRole.success ? { role: parsedRole.data } : {}) };
 }
 
+const SignInBlocksSchema = z.object({ tools: z.union([z.literal("every"), z.array(z.string())]), reason: z.string() });
+
 /**
  * Read `?packages=`: one id per repeated parameter, or the older comma-joined
  * list. A value that is exactly a registered package id is that id, so an id
@@ -1084,7 +1086,8 @@ Use detail="lite" for lightweight browsing (names + descriptions only), or detai
             return await handleHealthCheckPackage(args as any, registry, catalog);
 
           case "authenticate": {
-            const result = await handleAuthenticate(args as any, registry, catalog, catalogRefresher);
+            const signInBlocks = SignInBlocksSchema.optional().parse(request.params._meta?.["rebel/signInBlocks"]);
+            const result = await handleAuthenticate(args as any, registry, catalog, catalogRefresher, signInBlocks);
             // A failed sign-in may quote the connector's error, and so its configuration. A
             // successful one is left whole: its sign-in link must reach the person unchanged.
             return result?.isError

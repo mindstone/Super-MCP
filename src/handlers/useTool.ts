@@ -1753,8 +1753,7 @@ async function handleUseToolImpl(
   // A name that matches no connector gets no label: the error says nothing about where it would have run.
   if (context?.dispatchFacts && registry.getPackage(package_id)) context.dispatchFacts.packageId = package_id;
 
-  // The raw arguments; the dispatch backstop checks them again after alias repair.
-  assertToolAccess(registry, package_id, tool_id, args);
+  assertToolAccess(registry, package_id, tool_id);
 
   // A connector that is not ready is loaded again first; the call is told while that waits for its running calls.
   await catalog.ensurePackageLoaded(package_id, {
@@ -2598,9 +2597,6 @@ async function handleUseToolImpl(
     });
   } catch (error) {
     if (context?.dispatchFacts) context.dispatchFacts.error = error;
-    // The dispatch backstop's safety refusal is the answer as it stands: an argument
-    // renamed by key repair above reaches it only there.
-    if (isRecord(error) && error.code === ERROR_CODES.TOOL_BLOCKED) throw error;
     registry.notifyActivity(package_id);
     if (error instanceof FileReadAdmissionError) {
       return buildOuter({

@@ -10,7 +10,6 @@ import { getLogger } from "../logging.js";
 import { PackageRegistry } from "../registry.js";
 import { describePackageNotFound } from "../utils/packageResolution.js";
 import { getSecurityPolicy } from "../security.js";
-import { safetyBlock, safetyBlockMessage } from "../safetyDisabledTools.js";
 import { BulkExportInput, BulkExportOutput } from "../types.js";
 import { resolveToolResultPayload, type ToolResultPayload } from "../utils/toolResultPayload.js";
 import {
@@ -806,7 +805,7 @@ async function runBulkExport(params: RunBulkExportParams): Promise<BulkExportOut
   };
 }
 
-function validateSecurityPolicy(packageId: string, toolId: string, args: Record<string, unknown>, registry: PackageRegistry): string | null {
+function validateSecurityPolicy(packageId: string, toolId: string, registry: PackageRegistry): string | null {
   const securityPolicy = getSecurityPolicy();
   const blockCheck = securityPolicy.isToolBlocked(packageId, toolId);
   if (blockCheck.blocked) {
@@ -819,11 +818,6 @@ function validateSecurityPolicy(packageId: string, toolId: string, args: Record<
     // errors, so no server-level advice gets appended here — the discovery hint
     // must be in the message itself (residue-chunk9 item 3).
     return `${describePackageNotFound(registry, packageId).message}. ${PACKAGE_DISCOVERY_HINT}`;
-  }
-
-  const block = safetyBlock(packageConfig, toolId, args);
-  if (block !== undefined) {
-    return safetyBlockMessage(packageId, toolId, block);
   }
 
   if (securityPolicy.isAdminDisabled(packageConfig.catalogId, toolId)) {
@@ -882,7 +876,7 @@ export async function handleBulkExport(
     return errorResponse(toErrorMessage(error));
   }
 
-  const securityError = validateSecurityPolicy(parsedInput.packageId, parsedInput.toolId, parsedInput.args, registry);
+  const securityError = validateSecurityPolicy(parsedInput.packageId, parsedInput.toolId, registry);
   if (securityError) {
     return errorResponse(securityError);
   }

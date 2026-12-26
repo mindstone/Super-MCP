@@ -1,14 +1,12 @@
 import type { PackageRegistry } from "./registry.js";
 import { ERROR_CODES, type ToolBlockedReason } from "./types.js";
 import { getSecurityPolicy } from "./security.js";
-import { assertNotSafetyDisabled } from "./safetyDisabledTools.js";
 import { getLogger } from "./logging.js";
 import { describePackageNotFound } from "./utils/packageResolution.js";
 
 const logger = getLogger();
 
-/** `args`, when given, are the call's arguments: an argument-scoped safety block refuses only a call that supplies one. */
-export function assertToolAccess(registry: PackageRegistry, package_id: string, tool_id?: string, args?: Record<string, unknown>): void {
+export function assertToolAccess(registry: PackageRegistry, package_id: string, tool_id?: string): void {
   // Check if tool is blocked by security policy
   const securityPolicy = getSecurityPolicy();
   const blockCheck = tool_id === undefined
@@ -24,7 +22,6 @@ export function assertToolAccess(registry: PackageRegistry, package_id: string, 
 
   const packageConfig = registry.getPackage(package_id);
   const catalogId = packageConfig?.catalogId;
-  if (tool_id !== undefined) assertNotSafetyDisabled(packageConfig, package_id, tool_id, args);
 
   // Check if tool is disabled by admin (takes precedence over user preference)
   if (tool_id !== undefined && securityPolicy.isAdminDisabled(catalogId, tool_id)) {

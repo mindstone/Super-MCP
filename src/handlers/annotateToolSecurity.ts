@@ -1,5 +1,4 @@
 import { getSecurityPolicy } from "../security.js";
-import { safetyBlock, type SafetyIdentity } from "../safetyDisabledTools.js";
 
 export interface SecurityAnnotation {
   blocked?: boolean;
@@ -11,11 +10,11 @@ export interface SecurityAnnotation {
 /**
  * Compute security annotation for a tool.
  * Shape-agnostic: returns only security fields to spread onto any output type.
- * Precedence: security-blocked > safety-disabled > admin-disabled > user-disabled.
+ * Precedence: security-blocked > admin-disabled > user-disabled.
  */
 export function computeSecurityAnnotation(
   packageId: string,
-  pkg: SafetyIdentity | undefined,
+  pkg: { catalogId?: string } | undefined,
   rawToolId: string,
 ): SecurityAnnotation {
   const securityPolicy = getSecurityPolicy();
@@ -23,12 +22,6 @@ export function computeSecurityAnnotation(
 
   if (blockCheck.blocked) {
     return { blocked: true, blocked_reason: blockCheck.reason };
-  }
-
-  // No call arguments here, so an argument-scoped local-fs tool shows as allowed; a call naming the argument is refused.
-  const safety = safetyBlock(pkg, rawToolId);
-  if (safety !== undefined) {
-    return { blocked: true, blocked_reason: safety.reason };
   }
 
   if (securityPolicy.isAdminDisabled(pkg?.catalogId, rawToolId)) {

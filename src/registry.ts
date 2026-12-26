@@ -28,7 +28,6 @@ import { oauthErrorLogText } from "./auth/oauthErrorLogging.js";
 import { isAuthLikeError } from "./auth/authLikeVocabulary.js";
 import { getLogger } from "./logging.js";
 import { SecurityPolicy, SecurityConfig, setSecurityPolicy } from "./security.js";
-import { assertNotSafetyDisabled } from "./safetyDisabledTools.js";
 import { NeverSentError, RegistryClosedError } from "./dispatchErrors.js";
 import { connectorCommandLabel, connectorUrlLabel } from "./connectorLabels.js";
 import { NpxInstallError, NpxInstallGuard, npxInstallTarget, type NpxInstallTarget } from "./clients/npxInstallGuard.js";
@@ -2295,8 +2294,6 @@ export class PackageRegistry {
 
   private async callToolOnce(packageId: string, toolId: string, args: any, context: ToolDispatchContext): Promise<any> {
     assertDispatchActive(context);
-    // Backstop: every route to a connector ends here, so a safety-disabled tool never runs.
-    assertNotSafetyDisabled(this.getPackage(packageId), packageId, toolId, args);
     let leaseClient = await this.tellWhileClosing(packageId, childCallContext(context), () => this.acquireLease(packageId));
     // Finding a healthy client may wait in the connector's queue behind other calls: the caller is told so.
     const acquire = () => this.getClient(packageId, true, childCallContext(context));

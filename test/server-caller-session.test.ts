@@ -20,7 +20,7 @@ vi.mock("@modelcontextprotocol/sdk/server/index.js", () => ({
 }));
 vi.mock("@modelcontextprotocol/sdk/server/stdio.js", () => ({ StdioServerTransport: class {} }));
 vi.mock("../src/configWatcher.js", () => ({ ConfigWatcher: class { async start() {} } }));
-vi.mock("../src/catalogRefresher.js", () => ({ CatalogRefresher: class { start() {} } }));
+vi.mock("../src/catalogRefresher.js", () => ({ CatalogRefresher: class { start() {} async refreshNow() {} } }));
 
 afterEach(() => {
   handlers.clear();
@@ -136,5 +136,29 @@ describe("server caller-session metadata", () => {
         kind: "automation", automationId: "daily", automationName: "Daily brief", sessionId: "host-request-run",
       },
     }, expect.anything());
+  });
+
+  it.each([
+    ["the chosen sign-in tool", { tools: ["authenticate_probe"], reason: "You blocked this sign-in." }, false],
+    ["every tool of the connector", { tools: "every", reason: "You blocked this sign-in." }, false],
+    ["only another tool", { tools: ["authenticate"], reason: "You blocked this sign-in." }, true],
+    ["nothing", undefined, true],
+  ])("signs in only past the host's Blocks, here on %s", async (_case, signInBlocks, runs) => {
+    const callTool = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "signed in" }] });
+    const registry = new PackageRegistry({ mcpServers: { browser: { command: "unused" } } } as any);
+    vi.spyOn(registry, "getClient").mockResolvedValue({
+      connect: vi.fn(), close: vi.fn(), callTool,
+      listTools: vi.fn().mockResolvedValue(["authenticate_probe", "authenticate"].map(name => ({ name, inputSchema: { type: "object" } }))),
+    });
+    vi.spyOn(registry, "startIdleReaper").mockImplementation(() => {});
+    vi.spyOn(PackageRegistry, "fromConfigFiles").mockResolvedValue(registry);
+    vi.spyOn(process, "on").mockReturnValue(process);
+    await startServer({ configPaths: [], transport: "stdio" });
+    const result = await handlers.get(CallToolRequestSchema)!({ params: {
+      name: "authenticate", arguments: { package_id: "browser" },
+      ...(signInBlocks ? { _meta: { "rebel/signInBlocks": signInBlocks } } : {}),
+    } }, { signal: new AbortController().signal, sendRequest: vi.fn() });
+    expect(callTool.mock.calls.map(([name]) => name)).toEqual(runs ? ["authenticate_probe"] : []);
+    expect(result.content[0].text).toContain(runs ? "signed in" : "You blocked this sign-in.");
   });
 });
