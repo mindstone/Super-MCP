@@ -148,6 +148,37 @@ describe("list_tools — not-found package ids explain what is connected (FOX-10
 });
 
 describe("use_tool — not-found package ids (FOX-10918)", () => {
+  it("does not route a switched-off bare package to its remaining account", async () => {
+    const registry = createRegistry(["Stripe-abc123"], { disabled: ["Stripe"] });
+    const callTool = vi.fn();
+    Object.assign(registry, { callTool, getClient: vi.fn(), notifyActivity: vi.fn() });
+    const catalog = Object.assign(createCatalog(), {
+      getTool: vi.fn(), getToolSchema: vi.fn(), findToolByName: vi.fn().mockReturnValue([]),
+    });
+    await expect(handleUseTool(
+      { package_id: "Stripe", tool_id: "get_account_info", args: {} }, registry, catalog,
+      { validate: vi.fn().mockReturnValue({ valid: true, errors: [], strippedArgs: [] }) } as never,
+    )).rejects.toMatchObject({ code: ERROR_CODES.PACKAGE_NOT_FOUND, data: { status: "disabled" } });
+    expect(callTool).not.toHaveBeenCalled();
+    expect(registry.findPackagesByAlias).not.toHaveBeenCalled();
+  });
+
+  it("does not route a skipped bare package to its remaining account", async () => {
+    const registry = createRegistry(["Stripe-abc123"], { skipped: ["Stripe"] });
+    const callTool = vi.fn();
+    Object.assign(registry, { callTool, getClient: vi.fn(), notifyActivity: vi.fn() });
+    const catalog = Object.assign(createCatalog(), {
+      getTool: vi.fn(), getToolSchema: vi.fn(), findToolByName: vi.fn().mockReturnValue([]),
+    });
+    await expect(handleUseTool(
+      { package_id: "STRIPE", tool_id: "get_account_info", args: {} }, registry, catalog,
+      { validate: vi.fn().mockReturnValue({ valid: true, errors: [], strippedArgs: [] }) } as never,
+    )).rejects.toMatchObject({ code: ERROR_CODES.PACKAGE_NOT_FOUND, data: { status: "load_failed" },
+      message: expect.stringContaining("couldn't be loaded because its configuration is invalid") });
+    expect(callTool).not.toHaveBeenCalled();
+    expect(registry.findPackagesByAlias).not.toHaveBeenCalled();
+  });
+
   it("names the connected account and does not call it", async () => {
     const registry = createRegistry(["GoogleWorkspace-jane-example-com"]);
     const callTool = vi.fn();

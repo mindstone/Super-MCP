@@ -30,6 +30,12 @@ export function resolvePackageId(
     return { outcome: "exact", packageId };
   }
 
+  const requested = packageId.toLowerCase();
+  if (registry.getDisabledPackageIds?.().some(id => id.toLowerCase() === requested) ||
+      registry.getSkippedPackages?.().some(pkg => pkg.id.toLowerCase() === requested)) {
+    return { outcome: "not_found" };
+  }
+
   const familyMatches = registry.findPackagesByAlias(packageId);
   if (familyMatches.length === 1) {
     const resolvedPackageId = familyMatches[0].id;
