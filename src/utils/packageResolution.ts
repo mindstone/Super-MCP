@@ -20,6 +20,9 @@ export type PackageResolution =
   | { outcome: "ambiguous"; candidateIds: string[] }
   | { outcome: "not_found" };
 
+/** Whether the last part of an id was allocated at random, so it says nothing about which account it is. */
+const hasAllocatedId = (id: string): boolean => /-[0-9a-f]{24,}$/.test(id);
+
 /** Resolve configured package identity only. Catalog readiness is deliberately not consulted. */
 export function resolvePackageId(
   registry: PackageResolutionRegistry,
@@ -37,7 +40,7 @@ export function resolvePackageId(
   }
 
   const familyMatches = registry.findPackagesByAlias(packageId);
-  if (familyMatches.length === 1) {
+  if (familyMatches.length === 1 && (familyMatches[0].id.toLowerCase() === requested || !hasAllocatedId(familyMatches[0].id))) {
     const resolvedPackageId = familyMatches[0].id;
     logger.debug("Resolved bare package alias to single instance", {
       original_package_id: packageId,
@@ -46,7 +49,8 @@ export function resolvePackageId(
     return { outcome: "unique_family", packageId: resolvedPackageId };
   }
 
-  if (familyMatches.length > 1) {
+  // One match with an allocated id is named, not chosen, so the caller can check the account.
+  if (familyMatches.length > 0) {
     return {
       outcome: "ambiguous",
       candidateIds: familyMatches.map((candidate) => candidate.id),
@@ -60,7 +64,7 @@ export function formatAmbiguousPackageMessage(
   packageId: string,
   candidateIds: string[],
 ): string {
-  return `Package alias '${packageId}' matches ${candidateIds.length} active accounts. Specify the full package_id (e.g. ${candidateIds.map((candidateId) => `'${candidateId}'`).join(", ")}).`;
+  return `Package alias '${packageId}' matches ${candidateIds.length} active ${candidateIds.length === 1 ? "account" : "accounts"}. Specify the full package_id (e.g. ${candidateIds.map((candidateId) => `'${candidateId}'`).join(", ")}).`;
 }
 
 export interface PackageNotFoundDescription {

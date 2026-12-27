@@ -9,6 +9,7 @@ import { toolCallFailure } from '../src/toolCallFailure.js';
 import { describe, it, expect, vi } from "vitest";
 import { handleUseTool } from "../src/handlers/useTool.js";
 import { PackageRegistry } from "../src/registry.js";
+import { resolvePackageId } from "../src/utils/packageResolution.js";
 import { Catalog } from "../src/catalog.js";
 import type { PackageConfig } from "../src/types.js";
 import { ValidationResult } from "../src/validator.js";
@@ -118,6 +119,32 @@ describe("useTool R2 — bare package alias resolver", () => {
     const meta = (response as { _meta?: Record<string, unknown> })._meta;
     const superMcp = meta?.superMcp as Record<string, unknown> | undefined;
     expect(superMcp).not.toHaveProperty("packageResolution");
+  });
+
+  it("resolves an allocated id written in another case", async () => {
+    const { mockRegistry } = createMocks({ packages: [makePackageConfig("Notes-0123456789abcdef01234567")] });
+    expect(resolvePackageId(mockRegistry, "NOTES-0123456789ABCDEF01234567"))
+      .toEqual({ outcome: "unique_family", packageId: "Notes-0123456789abcdef01234567" });
+  });
+
+  it("names the one remaining account instead of choosing it when its id was allocated", async () => {
+    const allocatedId = "Notes-0123456789abcdef01234567";
+    const { mockRegistry, mockCatalog, mockValidator } = createMocks({
+      packages: [makePackageConfig(allocatedId)],
+    });
+
+    await expect(handleUseTool(
+      { package_id: "Notes", tool_id: "list_workspace_accounts", args: {}, max_output_chars: null },
+      mockRegistry,
+      mockCatalog,
+      mockValidator,
+    )).rejects.toMatchObject({
+      message: expect.stringContaining(`matches 1 active account. Specify the full package_id (e.g. '${allocatedId}')`),
+      data: expect.objectContaining({
+        ambiguous: true,
+        candidates: [expect.objectContaining({ package_id: allocatedId })],
+      }),
+    });
   });
 
   it("throws ACCOUNT_SELECTION-style error on ambiguous alias", async () => {
