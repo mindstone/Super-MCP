@@ -28,7 +28,7 @@ afterEach(() => {
 });
 
 describe("server caller-session metadata", () => {
-  async function startWith(automations = false): Promise<{ handler: (...args: any[]) => Promise<any>; callTool: ReturnType<typeof vi.fn> }> {
+  async function startWith(automations = false, automationTool = "rebel_automations_create"): Promise<{ handler: (...args: any[]) => Promise<any>; callTool: ReturnType<typeof vi.fn> }> {
     const config: PackageConfig = {
       id: automations ? "RebelAutomations" : "RebelInbox", name: "Actions", transport: "http",
       base_url: "https://mcp.example.com/mcp", visibility: "default",
@@ -37,7 +37,7 @@ describe("server caller-session metadata", () => {
     const client: McpClient = {
       connect: vi.fn(), close: vi.fn(), callTool,
       listTools: vi.fn().mockResolvedValue([{
-        name: automations ? "rebel_automations_create" : "rebel_inbox_add", inputSchema: { type: "object", properties: {
+        name: automations ? automationTool : "rebel_inbox_add", inputSchema: { type: "object", properties: {
           name: { type: "string" }, title: { type: "string" }, source: { type: "object" }, references: { type: "array" },
         } },
       }]),
@@ -62,6 +62,34 @@ describe("server caller-session metadata", () => {
     expect(callTool).toHaveBeenCalledWith("rebel_automations_create", {
       name: "Copy", createdBy: { conversationId: "scheduled-run", automationId: "parent", surface },
     }, expect.anything());
+  });
+
+  it.each(["desktop", "cloud"] as const)("tells the automation list which run is asking, from request metadata on %s", async surface => {
+    const { handler, callTool } = await startWith(true, "rebel_automations_list");
+    await handler({ params: { name: "use_tool", _meta: { "rebel/callerSessionId": "scheduled-run", "rebel/callerSurface": surface },
+      arguments: { package_id: "RebelAutomations", tool_id: "rebel_automations_list", args: { callerSessionId: "model-guess" } },
+    } }, { signal: new AbortController().signal, sendRequest: vi.fn() });
+    expect(callTool).toHaveBeenCalledWith("rebel_automations_list", { callerSessionId: "scheduled-run" }, expect.anything());
+  });
+
+  it("drops a caller the model names when the host sends none", async () => {
+    const { handler, callTool } = await startWith(true, "rebel_automations_list");
+    await handler({ params: { name: "use_tool",
+      arguments: { package_id: "RebelAutomations", tool_id: "rebel_automations_list", args: { name: "Weekly report", callerSessionId: "model-guess" } },
+    } }, { signal: new AbortController().signal, sendRequest: vi.fn() });
+    expect(callTool).toHaveBeenCalledWith("rebel_automations_list", { name: "Weekly report" }, expect.anything());
+  });
+
+  it.each([
+    ["rebel_automations_create", { name: "Copy", references: ["brief.md"], createdBy: { conversationId: "scheduled-run", surface: "desktop" } }],
+    ["rebel_automations_list", { references: ["brief.md"], callerSessionId: "scheduled-run" }],
+  ] as const)("%s keeps only the host's attribution after Rebel repairs the model's arguments", async (tool, expected) => {
+    const { handler, callTool } = await startWith(true, tool);
+    await handler({ params: { name: "use_tool", _meta: { "rebel/callerSessionId": "scheduled-run", "rebel/callerSurface": "desktop" },
+      arguments: { package_id: "RebelAutomations", tool_id: tool, args: {
+        ...(tool === "rebel_automations_create" ? { name: "Copy" } : {}), references: '["brief.md"]', callerSessionId: "model-guess" } },
+    } }, { signal: new AbortController().signal, sendRequest: vi.fn() });
+    expect(callTool).toHaveBeenCalledWith(tool, expected, expect.anything());
   });
 
   it.each(["desktop", "cloud"] as const)("keeps a validated host Role from request metadata on %s", async surface => {

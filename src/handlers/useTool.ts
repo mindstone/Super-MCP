@@ -546,8 +546,10 @@ export interface UseToolCallContext {
   appOutput?: true;
 }
 
-function stripAutomationCreationAttribution(args: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(Object.entries(args).filter(([key]) => key !== "createdBy" && !key.startsWith("__rebel")));
+/** Fields only the host may set on an automation call: who made it, and which run is asking. */
+function stripAutomationHostAttribution(args: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(args).filter(([key]) =>
+    key !== "createdBy" && key !== "callerSessionId" && !key.startsWith("__rebel")));
 }
 
 /**
@@ -1845,7 +1847,8 @@ async function handleUseToolImpl(
   }
 
   const automationCreate = /^(?:RebelAutomations__)?rebel_automations_create$/.test(tool_id);
-  if (automationCreate) args = stripAutomationCreationAttribution(args);
+  const automationList = /^(?:RebelAutomations__)?rebel_automations_list$/.test(tool_id);
+  if (automationCreate || automationList) args = stripAutomationHostAttribution(args);
 
   // Validate arguments unconditionally (before checking dry_run).
   //
@@ -1952,7 +1955,7 @@ async function handleUseToolImpl(
     repairCrumbs.push(...keyCrumbs);
     const { breadcrumbs: coerceCrumbs } = coerceArgsToSchema(repaired, schema);
     repairCrumbs.push(...coerceCrumbs);
-    if (automationCreate) repaired = stripAutomationCreationAttribution(repaired);
+    if (automationCreate || automationList) repaired = stripAutomationHostAttribution(repaired);
 
     if (repairCrumbs.length > 0) {
       const reValidation = validator.validate(schema, repaired, { package_id, tool_id });
@@ -2233,8 +2236,13 @@ async function handleUseToolImpl(
         ...(batch ? { items: args.items.map((item: unknown) => isRecord(item) ? stamp(item) : item) } : {}),
       };
     }
+    if (automationList) {
+      args = stripAutomationHostAttribution(args);
+      // The list marks this run as the caller's own, so a scheduled run never reads itself as another run in progress.
+      if (context?.callerSessionId) args.callerSessionId = context.callerSessionId;
+    }
     if (automationCreate) {
-      args = stripAutomationCreationAttribution(args);
+      args = stripAutomationHostAttribution(args);
       if (context?.callerSessionId && context.callerSurface) {
         args.createdBy = {
           conversationId: context.callerSessionId,
