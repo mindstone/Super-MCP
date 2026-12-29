@@ -19,7 +19,7 @@ const STDIO_AUTH_DELEGATION_TIMEOUT_MS = 60_000;
 
 // Budget legs of the wait_for_completion OAuth path. The desktop host bounds the
 // WHOLE handleAuthenticate call with AUTHENTICATE_TOOL_TIMEOUT_MS (app repo:
-// src/main/services/mcpService.ts) — if you change any constant here, or
+// src/core/services/signInCallTimeout.ts) — if you change any constant here, or
 // FINISH_AUTH_TIMEOUT_MS / CONNECT_TIMEOUT_MS / LIST_TOOLS_TIMEOUT_MS in
 // ../clients/httpClient.ts, or REGISTRY_CONNECT_ATTEMPTS in ../registry.ts, the
 // desktop constant and src/handlers/__tests__/oauthBudgetInvariant.test.ts must
@@ -629,7 +629,7 @@ async function handleAuthenticateCore(
         // Wait for callback with state validation for CSRF protection.
         // Outer bound: the desktop host budgets this whole call (callback wait +
         // finishOAuth token exchange + reconnect + health check) with
-        // AUTHENTICATE_TOOL_TIMEOUT_MS in src/main/services/mcpService.ts —
+        // AUTHENTICATE_TOOL_TIMEOUT_MS in src/core/services/signInCallTimeout.ts —
         // that constant must strictly exceed the sum of these inner legs.
         // The 300s callback wait applies exactly ONCE per authenticate call —
         // to this accepted (or browser-floor) attempt (recall#2 F4).

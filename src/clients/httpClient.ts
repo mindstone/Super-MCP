@@ -393,7 +393,7 @@ export const CONNECT_TIMEOUT_MS = 30_000;
 // Bounds the OAuth token exchange (transport.finishAuth) so a hung token
 // endpoint fails fast instead of consuming the desktop host's whole outer
 // authenticate budget (AUTHENTICATE_TOOL_TIMEOUT_MS in the app repo's
-// src/main/services/mcpService.ts, which outer-bounds this leg plus the
+// src/core/services/signInCallTimeout.ts, which outer-bounds this leg plus the
 // callback wait, post-exchange reconnect, and health check).
 export const FINISH_AUTH_TIMEOUT_MS = 30_000;
 

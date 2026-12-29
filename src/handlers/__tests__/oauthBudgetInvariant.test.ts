@@ -23,7 +23,7 @@ vi.mock("../../logging.js", () => ({
 }));
 
 // Desktop outer budget: AUTHENTICATE_TOOL_TIMEOUT_MS in the app repo's
-// src/main/services/mcpService.ts. The process boundary makes importing it here
+// src/core/services/signInCallTimeout.ts. The process boundary makes importing it here
 // impractical — this literal + comment IS the coupling. If either side changes,
 // change both together (the desktop repo carries the mirror-image assertion in
 // src/main/services/__tests__/mcpService.oauthTimeout.test.ts).
