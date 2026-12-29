@@ -28,19 +28,23 @@ afterEach(() => {
 });
 
 describe("server caller-session metadata", () => {
-  async function startWith(automations = false, automationTool = "rebel_automations_create"): Promise<{ handler: (...args: any[]) => Promise<any>; callTool: ReturnType<typeof vi.fn> }> {
+  async function startWith(automations = false, automationTool?: string): Promise<{ handler: (...args: any[]) => Promise<any>; callTool: ReturnType<typeof vi.fn> }> {
     const config: PackageConfig = {
       id: automations ? "RebelAutomations" : "RebelInbox", name: "Actions", transport: "http",
       base_url: "https://mcp.example.com/mcp", visibility: "default",
     };
     const callTool = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "created" }] });
+    const automationTools = automationTool ? [automationTool] : [
+      "rebel_automations_create", "rebel_automations_update", "rebel_automations_list",
+    ];
+    const toolNames = automations ? automationTools : ["rebel_inbox_add"];
     const client: McpClient = {
       connect: vi.fn(), close: vi.fn(), callTool,
-      listTools: vi.fn().mockResolvedValue([{
-        name: automations ? automationTool : "rebel_inbox_add", inputSchema: { type: "object", properties: {
+      listTools: vi.fn().mockResolvedValue(toolNames.map(name => ({
+        name, inputSchema: { type: "object", properties: {
           name: { type: "string" }, title: { type: "string" }, source: { type: "object" }, references: { type: "array" },
         } },
-      }]),
+      }))),
     };
     const registry = new PackageRegistry({ packages: [config] });
     vi.spyOn(registry, "getClient").mockResolvedValue(client);
@@ -63,6 +67,35 @@ describe("server caller-session metadata", () => {
       name: "Copy", createdBy: { conversationId: "scheduled-run", automationId: "parent", surface },
     }, expect.anything());
   });
+
+  it("forwards the host's filing handle with an automation create, never one the model wrote", async () => {
+    const { handler, callTool } = await startWith(true);
+    const request = (_meta: Record<string, unknown>, args: Record<string, unknown>) => handler({ params: {
+      name: "use_tool", _meta: { "rebel/callerSessionId": "conversation", "rebel/callerSurface": "desktop", ..._meta },
+      arguments: { package_id: "RebelAutomations", tool_id: "rebel_automations_create", args },
+    } }, { signal: new AbortController().signal, sendRequest: vi.fn() });
+    await request({ "rebel/inboxFilingCall": "host-handle" }, { name: "Copy" });
+    await request({}, { name: "Copy" });
+    await expect(request({}, { name: "Copy", "rebel/inboxFilingCall": "from-the-model" })).rejects.toMatchObject({ code: -33003 });
+    expect(callTool.mock.calls.map(([, , context]) => context.metadata?.["rebel/inboxFilingCall"])).toEqual(["host-handle", undefined]);
+  });
+
+  it.each(["rebel_automations_update", "RebelAutomations__rebel_automations_update"])(
+    "forwards only the host filing handle for %s and none for list", async toolId => {
+      const { handler, callTool } = await startWith(true);
+      const request = (tool_id: string, args: Record<string, unknown> = {}) => handler({ params: {
+        name: "use_tool",
+        _meta: { "rebel/callerSessionId": "conversation", "rebel/callerSurface": "desktop", "rebel/inboxFilingCall": "host-handle" },
+        arguments: { package_id: "RebelAutomations", tool_id, args },
+      } }, { signal: new AbortController().signal, sendRequest: vi.fn() });
+      await request(toolId, { name: "Edited" });
+      await request("rebel_automations_list");
+      await expect(request(toolId, { "rebel/inboxFilingCall": "from-the-model" })).rejects.toMatchObject({ code: -33003 });
+      expect(callTool.mock.calls.map(([, , context]) => context.metadata?.["rebel/inboxFilingCall"])).toEqual(["host-handle", undefined]);
+      expect(callTool.mock.calls[0][1]).toEqual({ name: "Edited" });
+      expect(callTool.mock.calls[1][1]).toEqual({ callerSessionId: "conversation" });
+    },
+  );
 
   it.each(["desktop", "cloud"] as const)("tells the automation list which run is asking, from request metadata on %s", async surface => {
     const { handler, callTool } = await startWith(true, "rebel_automations_list");

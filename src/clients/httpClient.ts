@@ -1041,7 +1041,7 @@ export class HttpMcpClient implements McpClient {
     // Matches the outer SDK's 90-minute idle backstop; raw progress renews it.
     // The env var overrides the default.
     const timeout = getToolTimeout(this.config);
-    const inboxFilingCall = this.packageId === "RebelInbox"
+    const inboxFilingCall = this.packageId === "RebelInbox" || this.packageId === "RebelAutomations"
       ? context.metadata?.["rebel/inboxFilingCall"]
       : undefined;
 

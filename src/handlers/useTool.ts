@@ -2256,10 +2256,13 @@ async function handleUseToolImpl(
     // before any bytes were sent is re-established (no auto-retry on mid-call
     // close). Replaces the separate `getClient` + `client.callTool` seam.
     const dispatch = context?.dispatch ?? { kind: "standalone" as const };
-    // Updates carry the filing context too; only the regex above stamps attribution.
     const inboxFilingContext = inboxFilingTool || guidanceAction === 'update'
       || tool_id === 'rebel_inbox_update' || tool_id === 'RebelInbox__rebel_inbox_update';
-    const connectorDispatch = package_id === 'RebelInbox' && inboxFilingContext && context?.inboxFilingCall
+    // The bridge needs the host's filing context for both saves. Only create stamps createdBy.
+    const automationUpdate = /^(?:RebelAutomations__)?rebel_automations_update$/.test(tool_id);
+    const takesFilingCall = (package_id === 'RebelInbox' && inboxFilingContext)
+      || (package_id === 'RebelAutomations' && (automationCreate || automationUpdate));
+    const connectorDispatch = takesFilingCall && context?.inboxFilingCall
       ? { ...dispatch, inboxFilingCall: context.inboxFilingCall }
       : dispatch;
     const connectorHomed = registry.isPackageHomed?.(package_id);

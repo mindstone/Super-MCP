@@ -106,6 +106,7 @@ describe('HttpMcpClient SSE -> StreamableHTTP transport fallback', () => {
   it.each([
     ['acme-helpdesk', {}],
     ['RebelInbox', { 'rebel/inboxFilingCall': 'test-filing-call' }],
+    ['RebelAutomations', { 'rebel/inboxFilingCall': 'test-filing-call' }],
   ])('sends only destination-appropriate metadata to %s', async (packageId, expectedMetadata) => {
     const toolRequests: unknown[] = [];
     globalThis.fetch = vi.fn(async (_url, init?: RequestInit) => {
