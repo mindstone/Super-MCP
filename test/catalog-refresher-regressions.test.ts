@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Catalog } from "../src/catalog.js";
 import { CatalogRefresher } from "../src/catalogRefresher.js";
+import { handleAuthenticate } from "../src/handlers/authenticate.js";
+import { handleRestartPackage } from "../src/handlers/restartPackage.js";
 import { PackageRegistry } from "../src/registry.js";
 import type {
   ConnectOutcome,
@@ -317,6 +319,254 @@ describe("CatalogRefresher regression coverage", () => {
     expect(catalog.getPackageStatus(PACKAGE.id)).toBe("ready");
     expect(catalog.getRefreshInFlight(PACKAGE.id)).toBe(false);
     await refresher.dispose();
+  });
+
+  describe("callers waiting for a package load", () => {
+    let refresher: CatalogRefresher;
+
+    afterEach(async () => {
+      await refresher.dispose();
+      await flushMicrotasks(24);
+    });
+
+    function setup(packages: PackageConfig[], connect: Parameters<typeof registryStub>[1]) {
+      const { registry } = registryStub(packages, connect);
+      const catalog = new Catalog(registry);
+      refresher = new CatalogRefresher(catalog, registry, { concurrency: 1 });
+      return catalog;
+    }
+
+    function waitForPackage(catalog: Catalog) {
+      const onReleased = vi.fn();
+      const released = catalog.ensurePackageLoaded(PACKAGE.id).then(() => {
+        onReleased(catalog.getPackageStatus(PACKAGE.id));
+      });
+      return { onReleased, released };
+    }
+
+    function setupWithBlocker(connect: () => Promise<ConnectOutcome>) {
+      const blocker = packageConfig("other-records");
+      const blockerStarted = deferred<void>();
+      const blockerLoad = deferred<ConnectOutcome>();
+      const packages = [PACKAGE, blocker];
+      const catalog = setup(packages, (packageId) => {
+        if (packageId === PACKAGE.id) return connect();
+        blockerStarted.resolve();
+        return blockerLoad.promise;
+      });
+      catalog.clearPackage(blocker.id);
+      return { catalog, packages, blockerStarted, blockerLoad };
+    }
+
+    it.each([
+      { label: "a caller joining the running load", arrival: "running" },
+      { label: "the caller who queued the first load", arrival: "queued" },
+      { label: "a caller arriving after the change", arrival: "superseded" },
+    ])("keeps $label waiting for the replacement", async ({ arrival }) => {
+      const first = deferred<ConnectOutcome>();
+      const firstStarted = deferred<void>();
+      const replacement = deferred<ConnectOutcome>();
+      const replacementStarted = deferred<void>();
+      const connect = vi.fn()
+        .mockImplementationOnce(() => {
+          firstStarted.resolve();
+          return first.promise;
+        })
+        .mockImplementationOnce(() => {
+          replacementStarted.resolve();
+          return replacement.promise;
+        });
+      const { catalog, blockerStarted, blockerLoad } = setupWithBlocker(connect);
+
+      const queued = arrival === "queued" ? waitForPackage(catalog) : undefined;
+      refresher.start();
+      await firstStarted.promise;
+      const joined = arrival === "running" ? waitForPackage(catalog) : undefined;
+      refresher.configurationChanged();
+      const { onReleased, released } = queued ?? joined ?? waitForPackage(catalog);
+
+      const outcome = { kind: "connected", client: clientWithTools() } as const;
+      first.resolve(outcome);
+      await blockerStarted.promise;
+      await flushMicrotasks();
+      expect(onReleased).not.toHaveBeenCalled();
+
+      blockerLoad.resolve(outcome);
+      await replacementStarted.promise;
+      await flushMicrotasks();
+      expect(onReleased).not.toHaveBeenCalled();
+
+      replacement.resolve(outcome);
+      await released;
+      expect(onReleased).toHaveBeenCalledWith("ready");
+    });
+
+    it.each([
+      { name: "restart_package", handler: handleRestartPackage, result: { success: true } },
+      { name: "authenticate", handler: handleAuthenticate, result: { status: "already_authenticated" } },
+    ])("returns the $name result while the replacement is still loading", async ({ handler, result }) => {
+      const first = deferred<ConnectOutcome>();
+      const firstStarted = deferred<void>();
+      const replacement = deferred<ConnectOutcome>();
+      const replacementStarted = deferred<void>();
+      const connect = vi.fn()
+        .mockImplementationOnce(() => {
+          firstStarted.resolve();
+          return first.promise;
+        })
+        .mockImplementationOnce(() => {
+          replacementStarted.resolve();
+          return replacement.promise;
+        });
+      const { registry } = registryStub([PACKAGE], connect);
+      const client = clientWithTools();
+      Object.assign(registry, {
+        getClient: vi.fn().mockResolvedValue(client),
+        restartPackage: vi.fn().mockResolvedValue({ success: true, message: "restarted" }),
+      });
+      const catalog = new Catalog(registry);
+      seedReady(catalog, PACKAGE.id);
+      refresher = new CatalogRefresher(catalog, registry);
+      refresher.start();
+
+      const onResponse = vi.fn();
+      const response = handler({ package_id: PACKAGE.id }, registry, catalog, refresher).then((reply) => {
+        onResponse(reply.isError, JSON.parse(reply.content[0].text));
+      });
+      const outcome = { kind: "connected", client } as const;
+      try {
+        await firstStarted.promise;
+        expect(onResponse).not.toHaveBeenCalled();
+        refresher.configurationChanged();
+        first.resolve(outcome);
+        await replacementStarted.promise;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(onResponse).toHaveBeenCalledWith(false, expect.objectContaining(result));
+      } finally {
+        first.resolve(outcome);
+        replacement.resolve(outcome);
+        await response;
+      }
+    });
+
+    it("keeps the caller waiting when the replacement is superseded too", async () => {
+      const first = deferred<ConnectOutcome>();
+      const second = deferred<ConnectOutcome>();
+      const secondStarted = deferred<void>();
+      const third = deferred<ConnectOutcome>();
+      const thirdStarted = deferred<void>();
+      const connect = vi.fn()
+        .mockReturnValueOnce(first.promise)
+        .mockImplementationOnce(() => {
+          secondStarted.resolve();
+          return second.promise;
+        })
+        .mockImplementationOnce(() => {
+          thirdStarted.resolve();
+          return third.promise;
+        });
+      const catalog = setup([PACKAGE], connect);
+      refresher.start();
+      await flushMicrotasks();
+      const { onReleased, released } = waitForPackage(catalog);
+      const outcome = { kind: "connected", client: clientWithTools() } as const;
+
+      refresher.configurationChanged();
+      first.resolve(outcome);
+      await secondStarted.promise;
+      refresher.configurationChanged();
+      second.resolve(outcome);
+      await thirdStarted.promise;
+      await flushMicrotasks();
+      expect(onReleased).not.toHaveBeenCalled();
+
+      third.resolve(outcome);
+      await released;
+      expect(onReleased).toHaveBeenCalledWith("ready");
+    });
+
+    it.each([
+      { load: "only the first load running", queueReplacement: false },
+      { load: "a replacement already queued", queueReplacement: true },
+    ])("releases the caller after package removal with $load", async ({ queueReplacement }) => {
+      const first = deferred<ConnectOutcome>();
+      const { catalog, packages, blockerStarted } = setupWithBlocker(() => first.promise);
+      refresher.start();
+      await flushMicrotasks();
+      const { onReleased, released } = waitForPackage(catalog);
+      if (queueReplacement) refresher.configurationChanged();
+      packages.shift();
+      refresher.configurationChanged();
+
+      first.resolve({ kind: "connected", client: clientWithTools() });
+      await blockerStarted.promise;
+      await flushMicrotasks();
+      expect(onReleased).toHaveBeenCalledWith("unknown");
+      await released;
+    });
+
+    it("releases a caller waiting for a queued replacement on disposal", async () => {
+      const first = deferred<ConnectOutcome>();
+      const { catalog, blockerStarted } = setupWithBlocker(() => first.promise);
+      refresher.start();
+      await flushMicrotasks();
+      refresher.configurationChanged();
+      first.resolve({ kind: "connected", client: clientWithTools() });
+      await blockerStarted.promise;
+
+      const { onReleased, released } = waitForPackage(catalog);
+      await flushMicrotasks();
+      expect(onReleased).not.toHaveBeenCalled();
+      await refresher.dispose();
+      await released;
+      expect(onReleased).toHaveBeenCalledWith("connecting");
+    });
+
+    it("keeps a caller who first waited for a superseded probe waiting for the replacement", async () => {
+      const probeLoad = deferred<ConnectOutcome>();
+      const replacement = deferred<ConnectOutcome>();
+      const replacementStarted = deferred<void>();
+      const connect = vi.fn()
+        .mockReturnValueOnce(probeLoad.promise)
+        .mockImplementationOnce(() => {
+          replacementStarted.resolve();
+          return replacement.promise;
+        });
+      const catalog = setup([PACKAGE], connect);
+      seedReady(catalog, PACKAGE.id);
+      refresher.start();
+      catalog.clearPackage(PACKAGE.id);
+
+      const probe = refresher.probeNow(PACKAGE.id);
+      const { onReleased, released } = waitForPackage(catalog);
+      refresher.configurationChanged();
+      const outcome = { kind: "connected", client: clientWithTools() } as const;
+      probeLoad.resolve(outcome);
+      await expect(probe).resolves.toEqual({ status: "not_ready", reason: "superseded" });
+      await replacementStarted.promise;
+      await flushMicrotasks();
+      expect(onReleased).not.toHaveBeenCalled();
+
+      replacement.resolve(outcome);
+      await released;
+      expect(onReleased).toHaveBeenCalledWith("ready");
+    });
+
+    it("releases the caller when a load fails with no replacement", async () => {
+      const first = deferred<ConnectOutcome>();
+      const catalog = setup([PACKAGE], () => first.promise);
+      refresher.start();
+      const { onReleased, released } = waitForPackage(catalog);
+
+      first.resolve({
+        kind: "transient_failure",
+        failureClass: "timeout",
+        error: new Error("catalog connection failed"),
+      });
+      await flushMicrotasks(24);
+      expect(onReleased).toHaveBeenCalledWith("error");
+      await released;
+    });
   });
 
   it("re-arms readiness instead of repeatedly polling a resolved promise", async () => {

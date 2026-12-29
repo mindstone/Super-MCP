@@ -29,6 +29,12 @@ afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await c
 
 const tool = { name: 'write', inputSchema: { type: 'object' as const, properties: { label: { type: 'string' } } } };
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(resolvePromise => { resolve = resolvePromise; });
+  return { promise, resolve };
+}
+
 /** A connector whose every slot is held by a running call, so the next call has to queue. */
 async function busyConnector(transport: 'stdio' | 'http', { registered = false } = {}) {
   const config: PackageConfig = transport === 'stdio'
@@ -548,6 +554,50 @@ describe('http connector whose session expires while every slot is busy', () => 
     expect(await late).toMatchObject({ content: [{ text: 'late' }] });
     expect(opened).toBe(2);
   });
+});
+
+it('waits for the replacement load before dispatching use_tool', async () => {
+  const { registry, local, sent } = await busyConnector('stdio');
+  const firstStarted = deferred();
+  const first = deferred();
+  const replacementStarted = deferred();
+  const replacement = deferred();
+  const outcome = { kind: 'connected', client: local } as const;
+  const notice = { progress: 1, _meta: { [CONNECTOR_WAIT_META]: { version: 1, phase: 'queued', name: 'Acme' } } };
+  vi.spyOn(registry, 'connectForCatalog')
+    .mockImplementationOnce(async () => {
+      firstStarted.resolve();
+      await first.promise;
+      return outcome;
+    })
+    .mockImplementationOnce(async (_packageId, options) => {
+      await options?.waiting?.onprogress?.(notice);
+      replacementStarted.resolve();
+      await replacement.promise;
+      return outcome;
+    });
+  const catalog = new Catalog(registry);
+  const refresher = new CatalogRefresher(catalog, registry);
+  cleanup.push(() => refresher.dispose());
+  refresher.configurationChanged();
+  refresher.start();
+  await firstStarted.promise;
+
+  const onprogress = vi.fn();
+  const call = handleUseTool({ package_id: 'acme', tool_id: 'write', args: { label: 'after discovery' } }, registry, catalog, new Validator(),
+    { dispatch: { kind: 'standalone', onprogress } }).catch((error: unknown) => error);
+  refresher.configurationChanged();
+  first.resolve();
+  await replacementStarted.promise;
+  expect(sent).toEqual([]);
+
+  replacement.resolve();
+  expect(await call).toMatchObject({
+    isError: false,
+    content: [{ type: 'text', text: expect.stringContaining('after discovery') }],
+  });
+  expect(sent).toEqual(['after discovery']);
+  expect(onprogress).toHaveBeenCalledWith(notice);
 });
 
 describe.each(['stdio', 'http'] as const)('%s connector closed and opened again while another call runs', transport => {

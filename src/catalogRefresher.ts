@@ -228,7 +228,19 @@ export class CatalogRefresher {
     request: CatalogRefreshRequest = { reason: "passive" },
   ): Promise<void> {
     if (this.disposed || !this.registry.getPackage(packageId)) return Promise.resolve();
-    const refreshed = this.startRefreshNow(packageId, request);
+    let refreshed = this.startRefreshNow(packageId, request);
+    if (request.reason !== "restart" && request.reason !== "authentication") {
+      refreshed = refreshed.then(async () => {
+        // Follow the replacement when a superseded load leaves the package unready.
+        // Queueing drops waiters for removed packages, so joining one would never settle.
+        while (!this.disposed && this.catalog.getPackageStatus(packageId) !== "ready" && this.registry.getPackage(packageId)) {
+          const running = this.inFlight.get(packageId);
+          if (running) await running.promise;
+          else if (this.queue.has(packageId)) await this.enqueueAndWait(packageId, { forceReconnect: false, reason: "passive" });
+          else return;
+        }
+      });
+    }
     return request.waiting ? this.sharedWait(packageId).during(request.waiting, refreshed) : refreshed;
   }
 
