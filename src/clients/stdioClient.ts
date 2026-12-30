@@ -7,6 +7,7 @@ import { ErrorCode, McpError, type ListResourcesResult } from "@modelcontextprot
 import { exec } from "child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { getWorkspacePath } from "../forwardedFiles.js";
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -476,6 +477,11 @@ export class StdioMcpClient implements McpClient {
 
   getFileInputBases(): InputBases {
     return this.fileInputBases ?? effectiveInputBases(this.config);
+  }
+
+  matchesLaunchEnv(config: PackageConfig): boolean {
+    return this.config.cloudLaunchGeneration === config.cloudLaunchGeneration
+      && isDeepStrictEqual(this.config.env ?? {}, config.env ?? {});
   }
 
   constructor(packageId: string, config: PackageConfig) {

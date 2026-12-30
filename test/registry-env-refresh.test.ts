@@ -11,6 +11,8 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { once } from 'node:events';
+import { isDeepStrictEqual } from 'node:util';
+import type { PackageConfig } from '../src/types.js';
 import type { FSWatcher } from 'chokidar';
 
 const loggerCalls = vi.hoisted(() => [] as unknown[][]);
@@ -34,8 +36,12 @@ const connectAttempt = vi.hoisted(() => vi.fn<() => Promise<void>>());
 vi.mock('../src/clients/stdioClient.js', () => {
   class FakeStdioMcpClient {
     close = vi.fn().mockResolvedValue(undefined);
-    constructor(id: string, config: { env?: Record<string, string>; args?: string[] }) {
+    constructor(id: string, private config: PackageConfig) {
       constructed.push({ id, env: config.env ? { ...config.env } : undefined, args: config.args, client: this as any });
+    }
+    matchesLaunchEnv(next: PackageConfig) {
+      return this.config.cloudLaunchGeneration === next.cloudLaunchGeneration
+        && isDeepStrictEqual(this.config.env, next.env);
     }
     async connect(): Promise<void> { await connectAttempt(); }
     async listTools(): Promise<unknown[]> {
@@ -149,7 +155,7 @@ describe('PackageRegistry.refreshPackageEnvFromConfigFiles', () => {
     expect(registry.getPackage('QuickBooks')?.env?.QUICKBOOKS_REFRESH_TOKEN).toBe(NEW_TOKEN);
   });
 
-  it('reports env_changed when a refresh observes the unfinished config before its cloud env is restored', async () => {
+  it('restores cached cloud env without restarting a client already using it', async () => {
     const finishedEnv = {
       QUICKBOOKS_REFRESH_TOKEN: OLD_TOKEN, QUICKBOOKS_REALM: 'r1',
       MCP_HOST_BRIDGE_STATE: path.join(dir, 'rebel-inbox-bridge.json'),
@@ -164,7 +170,7 @@ describe('PackageRegistry.refreshPackageEnvFromConfigFiles', () => {
     });
     await fs.writeFile(configPath, configWith({ qbEnv: finishedEnv }));
     expect(await registry.applyConfigFromFiles([configPath])).toEqual({
-      status: 'ok', added: [], needsReload: [{ packageId: 'QuickBooks', reason: 'env_changed' }],
+      status: 'ok', added: [], updated: ['QuickBooks'], needsReload: [],
     });
     expect(await registry.getClient('QuickBooks')).toBe(live);
     expect(spawnsOf('QuickBooks')[0].client.close).not.toHaveBeenCalled();

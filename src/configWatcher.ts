@@ -158,14 +158,15 @@ export class ConfigWatcher {
 
 /** Reload policy before admitting additions, then publish the catalog generation. */
 export async function applyConfigurationChange(
-  registry: { applyConfigFromFiles(configPaths: string[]): Promise<ConfigApplyResult> },
+  registry: { applyConfigFromFiles(configPaths: string[], packageIds?: readonly string[]): Promise<ConfigApplyResult> },
   catalogRefresher: { configurationChanged(): void },
   configPaths: string[],
+  packageIds?: readonly string[],
 ): Promise<ConfigApplyResult> {
   if (!await reloadSecurityPolicyFromConfigFiles(configPaths)) return { status: "failed" };
   let result: ConfigApplyResult;
   try {
-    result = await registry.applyConfigFromFiles(configPaths);
+    result = await registry.applyConfigFromFiles(configPaths, packageIds);
   } catch {
     logger.error("Failed to apply package configs after a config change");
     result = { status: "failed" };

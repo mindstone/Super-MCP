@@ -284,11 +284,21 @@ export type ConfigApplyResult =
   | {
       status: "ok";
       added: string[];
+      updated?: string[];
       needsReload: Array<
         | { packageId: string; reason: "removed" | "changed" | "env_changed" | "invalid" }
         | { reason: "config_files_changed" }
       >;
     };
+
+function packageIdentity(config: PackageConfig): PackageConfig {
+  return {
+    ...config,
+    env: undefined,
+    extra_headers: undefined,
+    cloudLaunchGeneration: undefined,
+  };
+}
 
 /** Names of env keys added, removed or changed between two env maps (sorted). */
 function changedEnvKeys(
@@ -1076,16 +1086,16 @@ export class PackageRegistry {
   }
 
   /** The caller must reload security policy before admitting new packages. */
-  async applyConfigFromFiles(configPaths: string[]): Promise<ConfigApplyResult> {
-    const apply = this.envRefreshQueue.then(() => this.reconcileFromConfigFilesNow(configPaths, "apply"));
+  async applyConfigFromFiles(configPaths: string[], packageIds: readonly string[] = []): Promise<ConfigApplyResult> {
+    const apply = this.envRefreshQueue.then(() => this.reconcileFromConfigFilesNow(configPaths, "apply", packageIds));
     this.envRefreshQueue = apply.then(() => undefined, () => undefined);
     return apply;
   }
 
   private reconcileFromConfigFilesNow(configPaths: string[], mode: "refresh"): Promise<PackageEnvRefreshResult>;
-  private reconcileFromConfigFilesNow(configPaths: string[], mode: "apply"): Promise<ConfigApplyResult>;
+  private reconcileFromConfigFilesNow(configPaths: string[], mode: "apply", packageIds: readonly string[]): Promise<ConfigApplyResult>;
   private async reconcileFromConfigFilesNow(
-    configPaths: string[], mode: "refresh" | "apply",
+    configPaths: string[], mode: "refresh" | "apply", packageIds: readonly string[] = [],
   ): Promise<PackageEnvRefreshResult | ConfigApplyResult> {
     if (this.terminal) {
       return mode === "apply" ? { status: "failed" } : { status: "ok", updated: [], notApplied: [] };
@@ -1117,27 +1127,13 @@ export class PackageRegistry {
     const applied: ConfigApplyResult & { status: "ok" } = { status: "ok", added: [], needsReload: [] };
     const additions: PackageConfig[] = [];
 
-    // Capture every difference before the env refresh changes cached configs.
+    // Capture additions before reconciling existing packages.
     if (mode === "apply") {
       const currentIds = new Set(this.packages.map((pkg) => pkg.id));
       for (const pkg of fresh) {
         if (!currentIds.has(pkg.id)) additions.push(pkg);
       }
       applied.added = additions.map((pkg) => pkg.id);
-      for (const current of this.packages) {
-        const next = freshById.get(current.id);
-        if (!next) {
-          // Also reached when a running package's new entry fails validation: it is
-          // absent from the validated list. Every reason restarts, so only the label differs.
-          applied.needsReload.push({ packageId: current.id, reason: "removed" });
-        } else if (!isDeepStrictEqual({ ...current, env: undefined }, { ...next, env: undefined })) {
-          // A generation-only change must reload (e.g. A → B → A) so the router reports the current generation.
-          // A cloud env-only edit that advances the generation therefore reports "changed".
-          applied.needsReload.push({ packageId: current.id, reason: "changed" });
-        } else if (!isDeepStrictEqual(current.env, next.env)) {
-          applied.needsReload.push({ packageId: current.id, reason: "env_changed" });
-        }
-      }
       for (const invalid of skipped) {
         if (!currentIds.has(invalid.id) && !this.skippedPackages.some((pkg) => pkg.id === invalid.id)) {
           applied.needsReload.push({ packageId: invalid.id, reason: "invalid" });
@@ -1150,32 +1146,35 @@ export class PackageRegistry {
 
     const previousHomes = this.config.packageHomes;
     this.config.packageHomes = mergedConfig.packageHomes;
+    const restartAfterConfigChange = (id: string, drain: boolean) => {
+      void this.restartPackage(id, { drain }).then(
+        (result) => {
+          if (!result.success && !this.terminal) {
+            logger.warn("Package restart after config change did not complete", { package_id: id });
+          }
+        },
+        () => {
+          if (!this.terminal) logger.warn("Package restart after config change failed", { package_id: id });
+        },
+      );
+    };
+    const changedHomes = new Set<string>();
     for (const pkg of this.packages) {
       if (isDeepStrictEqual(previousHomes?.[pkg.id], this.config.packageHomes?.[pkg.id])) continue;
       for (const [client, id] of this.constructedClients) {
         if (id === pkg.id) await this.closeAfterFailure(id, client, "home_changed", "Failed to close MCP client after package home change");
       }
-      // Not awaited: the restart queues behind any eviction of this package, which
-      // waits for running calls, and a call that is still spawning waits for this
-      // config queue. Its barrier is set synchronously, so calls arriving from here
-      // on wait for it and then use the new home.
       if (this.clients.has(pkg.id)) {
-        void this.restartPackage(pkg.id).then(
-          (result) => {
-            if (!result.success && !this.terminal) {
-              logger.warn("Package restart after home change did not complete", { package_id: pkg.id, message: result.message });
-            }
-          },
-          (error: unknown) => {
-            logger.warn("Package restart after home change failed", {
-              package_id: pkg.id,
-              error: error instanceof Error ? error.message : String(error),
-            });
-          },
-        );
+        changedHomes.add(pkg.id);
+        restartAfterConfigChange(pkg.id, false);
       }
       logger.info("Package home changed", { package_id: pkg.id });
     }
+
+    // A watcher or unrelated spawn can already have refreshed the cache.
+    // The child keeps its original launch config until its next start.
+    const credentialRestarts = new Set<string>();
+    const explicitTargets = new Set(packageIds);
 
     for (let i = 0; i < this.packages.length; i++) {
       const current = this.packages[i];
@@ -1183,18 +1182,44 @@ export class PackageRegistry {
       freshById.delete(current.id);
       if (!next) {
         updated.notApplied.push({ packageId: current.id, reason: "removed" });
+        if (mode === "apply") applied.needsReload.push({ packageId: current.id, reason: "removed" });
         continue;
       }
       const changedKeys = changedEnvKeys(current.env, next.env);
-      if (changedKeys.length === 0) continue;
-      if (current.transport !== "stdio" || next.transport !== "stdio") {
-        updated.notApplied.push({ packageId: current.id, reason: "not_stdio" });
-        continue;
-      }
-      if (!isDeepStrictEqual({ ...current, env: undefined, cloudLaunchGeneration: undefined },
-        { ...next, env: undefined, cloudLaunchGeneration: undefined })) {
-        updated.notApplied.push({ packageId: current.id, reason: "identity_changed" });
-        continue;
+      const isTarget = explicitTargets.has(current.id);
+      if (mode === "apply" && (isTarget || explicitTargets.size === 0)) {
+        if (!isDeepStrictEqual(packageIdentity(current), packageIdentity(next))) {
+          applied.needsReload.push({ packageId: current.id, reason: "changed" });
+          continue;
+        }
+        const changed = !isDeepStrictEqual(current, next);
+        if (!changed && !isTarget) continue;
+        (applied.updated ??= []).push(current.id);
+        const client = this.clients.get(current.id);
+        // A named save can also replace a profile read by the child at startup.
+        const staleClient = client && (isTarget || (client instanceof StdioMcpClient ? !client.matchesLaunchEnv(next) : changed));
+        if (staleClient || this.clientPromises.has(current.id)) {
+          credentialRestarts.add(current.id);
+        }
+      } else {
+        if (mode === "apply" && !isDeepStrictEqual(packageIdentity(current), packageIdentity(next))) {
+          applied.needsReload.push({ packageId: current.id, reason: "changed" });
+          continue;
+        }
+        if (mode === "apply" && current.transport === "http" && !isDeepStrictEqual(current, next)) {
+          applied.needsReload.push({ packageId: current.id, reason: "changed" });
+          continue;
+        }
+        if (changedKeys.length === 0) continue;
+        if (current.transport !== "stdio" || next.transport !== "stdio") {
+          updated.notApplied.push({ packageId: current.id, reason: "not_stdio" });
+          continue;
+        }
+        if (!isDeepStrictEqual({ ...current, env: undefined, cloudLaunchGeneration: undefined },
+          { ...next, env: undefined, cloudLaunchGeneration: undefined })) {
+          updated.notApplied.push({ packageId: current.id, reason: "identity_changed" });
+          continue;
+        }
       }
       this.packages[i] = next;
       // Keep the raw entry in step, so a later restartPackage (which
@@ -1205,6 +1230,14 @@ export class PackageRegistry {
       }
       updated.updated.push({ packageId: current.id, changedKeys });
     }
+
+    // Install each barrier before returning, without holding the config queue
+    // while calls drain or a pending connection reads that queue.
+    for (const id of credentialRestarts) {
+      if (changedHomes.has(id) || this.isPackageHomed(id)) continue;
+      restartAfterConfigChange(id, true);
+    }
+
     if (mode === "apply") {
       if (this.terminal) return { status: "failed" };
       for (const pkg of additions) {
@@ -1213,8 +1246,9 @@ export class PackageRegistry {
         this.config.mcpServers ??= {};
         this.config.mcpServers[pkg.id] = mergedConfig.mcpServers![pkg.id];
       }
-      logger.info("Applied configuration additions; remaining changes need a router reload", {
+      logger.info("Applied live connector configuration", {
         added: applied.added,
+        updated_count: applied.updated?.length ?? 0,
         needs_reload: applied.needsReload,
       });
       return applied;
@@ -2818,7 +2852,7 @@ export class PackageRegistry {
    * Runs as the package's eviction: calls arriving meanwhile wait for it and then
    * reconnect with the fresh configuration. Re-expands environment variables from raw config.
    */
-  async restartPackage(packageId: string): Promise<{ success: boolean; message: string }> {
+  async restartPackage(packageId: string, options?: { drain: boolean }): Promise<{ success: boolean; message: string }> {
     if (this.terminal) {
       return this.terminalRestartResult(packageId);
     }
@@ -2830,11 +2864,15 @@ export class PackageRegistry {
     return this.runPackageBarrier(
       packageId,
       this.terminalRestartResult(packageId),
-      () => this.restartPackageNow(packageId),
+      async () => {
+        if (options?.drain) await this.waitForActiveLeases(packageId);
+        if (this.terminal) return this.terminalRestartResult(packageId);
+        return this.restartPackageNow(packageId, options?.drain === true);
+      },
     );
   }
 
-  private async restartPackageNow(packageId: string): Promise<{ success: boolean; message: string }> {
+  private async restartPackageNow(packageId: string, configAlreadyApplied: boolean): Promise<{ success: boolean; message: string }> {
     // Wait for any pending connection to complete first (race condition handling)
     const pendingPromise = this.clientPromises.get(packageId);
     if (pendingPromise) {
@@ -2886,7 +2924,7 @@ export class PackageRegistry {
     }
 
     // Re-normalize from raw config to pick up env var changes
-    const serverConfig = this.config.mcpServers?.[packageId];
+    const serverConfig = configAlreadyApplied ? undefined : this.config.mcpServers?.[packageId];
     if (serverConfig) {
       const freshPkg = this.normalizeServerEntry(packageId, serverConfig);
       
@@ -2907,7 +2945,7 @@ export class PackageRegistry {
       
       this.packages[pkgIndex] = freshPkg;
       logger.info("Package config refreshed from raw config", { package_id: packageId });
-    } else {
+    } else if (!configAlreadyApplied) {
       logger.debug("No raw config found, keeping existing package config", { package_id: packageId });
     }
     

@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import type { PackageConfig } from '../src/types.js';
 
 const loggerCalls = vi.hoisted(() => [] as unknown[][]);
 vi.mock('../src/logging.js', () => {
@@ -18,8 +20,14 @@ const callTool = vi.hoisted(() => vi.fn());
 vi.mock('../src/clients/stdioClient.js', () => ({
   StdioMcpClient: class {
     close = vi.fn().mockResolvedValue(undefined);
-    constructor(id: string, config: { env?: Record<string, string> }) {
+    token?: string;
+    constructor(id: string, private config: PackageConfig) {
+      this.token = config.env?.TOKEN;
       constructed.push({ id, env: config.env ? { ...config.env } : undefined, close: this.close });
+    }
+    matchesLaunchEnv(next: PackageConfig) {
+      return this.config.cloudLaunchGeneration === next.cloudLaunchGeneration
+        && isDeepStrictEqual(this.config.env, next.env);
     }
     async connect() {}
     async listTools() { return []; }
@@ -31,6 +39,7 @@ vi.mock('../src/clients/stdioClient.js', () => ({
 
 import { PackageRegistry } from '../src/registry.js';
 import { PackageHomeClient } from '../src/clients/packageHomeClient.js';
+import { HttpMcpClient } from '../src/clients/httpClient.js';
 
 function initialServers() {
   return {
@@ -165,17 +174,110 @@ describe('PackageRegistry.applyConfigFromFiles', () => {
     expect(registry.getPackage(id)).toEqual(before);
   });
 
-  it('reports env-only changes before refreshing the next spawn env', async () => {
+  it('installs an env-only update before the next spawn', async () => {
     const live = await registry.getClient('Alpha');
     await write({ ...initialServers(), Alpha: { ...initialServers().Alpha, env: { TOKEN: 'new-token' } } });
-    expect(await registry.applyConfigFromFiles([configPath])).toEqual({ status: 'ok', added: [], needsReload: [{ packageId: 'Alpha', reason: 'env_changed' }] });
-    expect(await registry.getClient('Alpha')).toBe(live);
-    expect(constructed[0].close).not.toHaveBeenCalled();
+    expect(await registry.applyConfigFromFiles([configPath])).toEqual({ status: 'ok', added: [], updated: ['Alpha'], needsReload: [] });
+    expect(await registry.getClient('Alpha')).not.toBe(live);
     expect(registry.getPackage('Alpha')?.env).toEqual({ TOKEN: 'new-token' });
-    await registry.restartPackage('Alpha');
-    await registry.getClient('Alpha');
     expect(constructed.at(-1)?.env).toEqual({ TOKEN: 'new-token' });
     expect(JSON.stringify(loggerCalls)).not.toContain('new-token');
+  });
+
+  it('applies a cloud launch generation change to only its connector', async () => {
+    const alpha = await registry.getClient('Alpha');
+    const beta = await registry.getClient('Beta');
+    const cloudLaunchGeneration = '2eff536c-9c2a-48d3-8dbb-6706fa2e480c';
+    await write({ ...initialServers(), Alpha: { ...initialServers().Alpha, cloudLaunchGeneration } });
+
+    expect(await registry.applyConfigFromFiles([configPath])).toEqual({
+      status: 'ok', added: [], updated: ['Alpha'], needsReload: [],
+    });
+    expect(await registry.getClient('Alpha')).not.toBe(alpha);
+    expect(registry.getPackage('Alpha')?.cloudLaunchGeneration).toBe(cloudLaunchGeneration);
+    expect(await registry.getClient('Beta')).toBe(beta);
+  });
+
+  it('uses the saved headers on the next HTTP connection', async () => {
+    vi.spyOn(HttpMcpClient.prototype, 'connect').mockResolvedValue();
+    const remote = await registry.getClient('Remote');
+    const beta = await registry.getClient('Beta');
+    await write({ ...initialServers(), Remote: { ...initialServers().Remote, headers: { Authorization: 'test-new-header' } } });
+
+    expect(await registry.applyConfigFromFiles([configPath], ['Remote'])).toEqual({
+      status: 'ok', added: [], updated: ['Remote'], needsReload: [],
+    });
+    expect(await registry.getClient('Remote')).not.toBe(remote);
+    expect(registry.getPackage('Remote')?.extra_headers).toEqual({ Authorization: 'test-new-header' });
+    expect(await registry.getClient('Beta')).toBe(beta);
+    expect(JSON.stringify(loggerCalls)).not.toContain('test-new-header');
+  });
+
+  it.each([false, true])('uses saved credentials on the next call during a turn (watcher ran first: %s)', async (watcherFirst) => {
+    const context = { kind: 'standalone' } as const;
+    const denied = { isError: true, content: [{ type: 'text', text: 'Sign-in refused' }] };
+    const accepted = { content: [{ type: 'text', text: 'Connected' }] };
+    callTool.mockImplementation(function (this: { token?: string }) {
+      return this.token === 'new-token' ? accepted : denied;
+    });
+    expect(await registry.callTool('Alpha', 'check', {}, context)).toEqual(denied);
+    const beta = await registry.getClient('Beta');
+
+    let release!: () => void;
+    let entered!: () => void;
+    const running = new Promise<void>((resolve) => { entered = resolve; });
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    callTool.mockImplementationOnce(async () => {
+      entered();
+      await pending;
+      return { content: [{ type: 'text', text: 'Sent' }] };
+    });
+    const inFlight = registry.callTool('Alpha', 'send', {}, context);
+    await running;
+    let nextCall: Promise<unknown> | undefined;
+    try {
+      await write({
+        ...initialServers(),
+        Alpha: { ...initialServers().Alpha, env: { TOKEN: 'new-token' } },
+        Beta: { ...initialServers().Beta, env: { TOKEN: 'rotated-in-background' } },
+      });
+      if (watcherFirst) await registry.refreshPackageEnvFromConfigFiles([configPath]);
+      expect(await registry.applyConfigFromFiles([configPath], ['Alpha'])).toEqual({
+        status: 'ok', added: [], updated: ['Alpha'], needsReload: [],
+      });
+      nextCall = registry.callTool('Alpha', 'check', {}, context);
+      expect(await registry.getClient('Beta')).toBe(beta);
+      expect(constructed[1].close).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await expect(inFlight).resolves.toEqual({ content: [{ type: 'text', text: 'Sent' }] });
+    }
+    await expect(nextCall).resolves.toEqual(accepted);
+    expect(callTool.mock.calls.filter(([name]) => name === 'send')).toHaveLength(1);
+    expect(constructed[0].close).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(loggerCalls)).not.toContain('new-token');
+  });
+
+  it('acknowledges a saved connector whose cold config was already refreshed', async () => {
+    await write({ ...initialServers(), Alpha: { ...initialServers().Alpha, env: { TOKEN: 'new-token' } } });
+    await registry.refreshPackageEnvFromConfigFiles([configPath]);
+    expect(await registry.applyConfigFromFiles([configPath], ['Alpha'])).toEqual({
+      status: 'ok', added: [], updated: ['Alpha'], needsReload: [],
+    });
+    expect(constructed).toHaveLength(0);
+    await registry.getClient('Alpha');
+    expect(constructed[0].env).toEqual({ TOKEN: 'new-token' });
+  });
+
+  it('restarts a named connector that reads a saved profile at launch', async () => {
+    const alpha = await registry.getClient('Alpha');
+    const beta = await registry.getClient('Beta');
+
+    expect(await registry.applyConfigFromFiles([configPath], ['Alpha'])).toEqual({
+      status: 'ok', added: [], updated: ['Alpha'], needsReload: [],
+    });
+    expect(await registry.getClient('Alpha')).not.toBe(alpha);
+    expect(await registry.getClient('Beta')).toBe(beta);
   });
 
   it('copies only the added raw entry when the same write edits an existing package', async () => {

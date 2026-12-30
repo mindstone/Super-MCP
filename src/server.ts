@@ -286,7 +286,12 @@ export function registerHttpApiRoutes(
       return;
     }
     try {
-      const result = await applyConfigurationChange(registry, catalogRefresher, configPaths);
+      const request = z.object({ package_ids: z.array(z.string().min(1)).optional() }).safeParse(req.body ?? {});
+      if (!request.success) {
+        res.status(400).json({ status: "failed" });
+        return;
+      }
+      const result = await applyConfigurationChange(registry, catalogRefresher, configPaths, request.data.package_ids);
       if (result.status === "failed") {
         res.json(result);
         return;
@@ -294,6 +299,7 @@ export function registerHttpApiRoutes(
       res.json({
         status: "ok",
         added: result.added,
+        ...(result.updated ? { updated: result.updated } : {}),
         needs_reload: result.needsReload.map((entry) => (
           "packageId" in entry
             ? { package_id: entry.packageId, reason: entry.reason }

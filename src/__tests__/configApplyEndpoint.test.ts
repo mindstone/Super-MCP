@@ -56,32 +56,32 @@ describe('POST /api/config/apply', () => {
       },
     });
     expect(handlers).toHaveLength(2);
-    return async (headers: Record<string, string> = { host: 'localhost' }) => {
+    return async (headers: Record<string, string> = { host: 'localhost' }, body?: unknown) => {
       let status = 200;
-      let body: unknown;
+      let responseBody: unknown;
       const response = {
         status: (value: number) => { status = value; return response; },
-        json: (value: unknown) => { body = value; return response; },
+        json: (value: unknown) => { responseBody = value; return response; },
       } as unknown as express.Response;
-      const request = { headers } as express.Request;
+      const request = { headers, body } as express.Request;
       let route: unknown;
       handlers[0](request, response, () => { route = handlers[1](request, response, vi.fn()); });
       await route;
-      return { status, body };
+      return { status, body: responseBody };
     };
   }
 
   it('returns the wire shape and notifies the catalog once after applying under the new policy', async () => {
     const order: string[] = [];
     setPolicy.mockImplementationOnce(() => { order.push('security'); });
-    apply.mockImplementationOnce(async () => { order.push('apply'); return { status: 'ok', added: ['Beta'], needsReload: [{ packageId: 'Alpha', reason: 'env_changed' }, { reason: 'config_files_changed' }] }; });
+    apply.mockImplementationOnce(async () => { order.push('apply'); return { status: 'ok', added: ['Beta'], updated: ['Alpha'], needsReload: [{ reason: 'config_files_changed' }] }; });
     changed.mockImplementationOnce(() => { order.push('catalog'); });
-    expect(await register()()).toEqual({ status: 200, body: {
-      status: 'ok', added: ['Beta'], needs_reload: [{ package_id: 'Alpha', reason: 'env_changed' }, { reason: 'config_files_changed' }],
+    expect(await register()({ host: 'localhost' }, { package_ids: ['Alpha'] })).toEqual({ status: 200, body: {
+      status: 'ok', added: ['Beta'], updated: ['Alpha'], needs_reload: [{ reason: 'config_files_changed' }],
     } });
     expect(order).toEqual(['security', 'apply', 'catalog']);
     expect(changed).toHaveBeenCalledTimes(1);
-    expect(apply).toHaveBeenCalledWith([configPath]);
+    expect(apply).toHaveBeenCalledWith([configPath], ['Alpha']);
   });
 
   it.each(['https://example.com', 'null', ''])('rejects Origin %j', async (origin) => {
