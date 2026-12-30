@@ -5,6 +5,10 @@ import os from "node:os";
 import type { PackageRegistry } from "../src/registry.js";
 import type { Catalog } from "../src/catalog.js";
 
+// These tests exercise the router and real workspace writes. Router logs are irrelevant to the
+// result contract and must not write into the person's home directory during a test.
+vi.mock('../src/logging.js', () => ({ getLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) }));
+
 // The reply's size and the paging route, end to end through handleUseTool.
 // The result cache is module state, so each test imports a fresh copy.
 
@@ -356,3 +360,17 @@ describe("the argument echo depends on the arguments alone", () => {
 });
 
 const TINY_PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+describe("browser answer cap", () => {
+  it.each([{}, { tab: 4, fields: [{ ref: "@e1", value: "x".repeat(80000) }] }])("keeps a maximal encoded browser answer inline with or without a large fill", async args => {
+    await useWorkspace();
+    const start = 'tab 4 page "doc" "https://example.com/" title "Acme"\n- ';
+    const end = '\n@e1 button "Save"\ncursor @e1\n';
+    const answer = start + 'x'.repeat(17500 - JSON.stringify(start + end).length) + end;
+    expect(JSON.stringify(answer)).toHaveLength(17500);
+    const reply = leadingJson(await call(textResult(answer), args));
+    expect(reply.result).toEqual(textResult(answer));
+    expect(reply.args_used).toEqual(args);
+    expect(reply.telemetry.output_truncated).toBeUndefined();
+  });
+});
