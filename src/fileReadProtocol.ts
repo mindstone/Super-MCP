@@ -64,7 +64,7 @@ export function relayConnectorStart(evidence: ConnectorDispatchEvidence, onprogr
 export type ToolDispatchContext = ProgressContext & { connectorDispatch?: ConnectorDispatchEvidence; inboxFilingCall?: string } & (
   | { kind: 'standalone'; signal?: AbortSignal; metadata?: Record<string, unknown> }
   | ({ kind: 'origin'; authority: unknown; metadata?: Record<string, unknown> } & OriginExtra));
-export interface ChildToolCallContext extends ProgressContext { writeMode?: WriteMode; readMode: ReadMode | 'unnegotiated'; metadata?: Record<string, unknown>; signal?: AbortSignal; connectorDispatch?: ConnectorDispatchEvidence }
+export interface ChildToolCallContext extends ProgressContext { getBrowserWindowChoice?: () => string | undefined; writeMode?: WriteMode; readMode: ReadMode | 'unnegotiated'; metadata?: Record<string, unknown>; signal?: AbortSignal; connectorDispatch?: ConnectorDispatchEvidence }
 export const standaloneDispatch: ToolDispatchContext = { kind: 'standalone' };
 
 export function matchesFileVersion(value: unknown): boolean {

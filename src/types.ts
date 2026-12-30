@@ -21,6 +21,11 @@ export type CatalogStatus = 'connecting' | 'ready' | 'auth_required' | 'setup_in
 
 export const DEFAULT_TOOL_TIMEOUT_MS = 90 * 60 * 1000;
 
+export const BROWSER_WINDOW_PREFERENCE = {
+  catalogId: 'bundled-browser-automation',
+  envKey: 'BROWSER_AUTOMATION_SHOW_WINDOW',
+} as const;
+
 export function getToolTimeout(config: Pick<PackageConfig, 'timeout'>): number {
   return config.timeout || parseInt(process.env.SUPER_MCP_TOOL_TIMEOUT || String(DEFAULT_TOOL_TIMEOUT_MS));
 }

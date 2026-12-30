@@ -5,6 +5,12 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import type PQueue from 'p-queue';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type express from 'express';
+import { registerHttpApiRoutes } from '../src/server.js';
+import { getSecurityPolicy, setSecurityPolicy } from '../src/security.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PackageRegistry } from '../src/registry.js';
 import { StdioMcpClient } from '../src/clients/stdioClient.js';
@@ -36,12 +42,13 @@ function deferred() {
 }
 
 /** A connector whose every slot is held by a running call, so the next call has to queue. */
-async function busyConnector(transport: 'stdio' | 'http', { registered = false } = {}) {
+async function busyConnector(transport: 'stdio' | 'http', { registered = false, configPath }: { registered?: boolean; configPath?: string } = {}) {
   const config: PackageConfig = transport === 'stdio'
     ? { id: 'acme', name: 'Acme', transport, visibility: 'default', command: 'unused', cwd: '/connector' }
     : { id: 'acme', name: 'Acme', transport, visibility: 'default', base_url: 'https://connector.example/mcp' };
   const connector = new Server({ name: 'acme', version: '1' }, { capabilities: { tools: {} } });
   const sent: string[] = [];
+  const windowChoices: unknown[] = [];
   const cancelled: string[] = [];
   const progress = new Map<string, (value?: number) => Promise<void>>();
   let release!: () => void;
@@ -50,24 +57,26 @@ async function busyConnector(transport: 'stdio' | 'http', { registered = false }
   connector.setRequestHandler(CallToolRequestSchema, async ({ params }, extra) => {
     const label = String(params.arguments?.label);
     sent.push(label);
+    windowChoices.push(params._meta?.['browser/showWindow']);
     progress.set(label, (value = 1) => extra.sendNotification({ method: 'notifications/progress', params: { progressToken: params._meta!.progressToken!, progress: value } }));
     extra.signal.addEventListener('abort', () => cancelled.push(label), { once: true });
     if (label.startsWith('running')) await held;
     return { content: [{ type: 'text', text: label }] };
   });
-  const local = transport === 'stdio' ? new StdioMcpClient('acme', config) : new HttpMcpClient('acme', config);
+  const registry = configPath ? await PackageRegistry.fromConfigFiles([configPath]) : new PackageRegistry({ mcpServers: { acme: transport === 'stdio'
+    ? { name: 'Acme', command: 'unused', cwd: '/connector' } : { name: 'Acme', url: 'https://connector.example/mcp' } } });
+  const launchConfig = configPath ? registry.getPackage('acme')! : config;
+  const local = transport === 'stdio' ? new StdioMcpClient('acme', launchConfig) : new HttpMcpClient('acme', launchConfig);
   const internals = local as unknown as { client: Client; requestQueue: PQueue; isConnected: boolean };
   const [left, right] = InMemoryTransport.createLinkedPair();
   await Promise.all([connector.connect(left), internals.client.connect(right)]);
   internals.isConnected = true;
   if (local instanceof StdioMcpClient) vi.spyOn(local, 'isTransportClosed').mockReturnValue(false);
-  const registry = new PackageRegistry({ mcpServers: { acme: transport === 'stdio'
-    ? { name: 'Acme', command: 'unused', cwd: '/connector' } : { name: 'Acme', url: 'https://connector.example/mcp' } } });
   // `registered` keeps the registry's own client lookup, health check included, as a real call meets it.
   if (registered) (registry as unknown as { clients: Map<string, unknown> }).clients.set('acme', local);
   else vi.spyOn(registry, 'getClient').mockResolvedValue(local);
   cleanup.push(() => connector.close(), () => internals.client.close(), () => registry.closeAll());
-  return { registry, sent, cancelled, release, internals, progress, connector, local, config };
+  return { registry, sent, cancelled, release, internals, progress, connector, local, config, windowChoices };
 }
 
 /** Fills every connector slot through `call`, then waits until each running call has reached the connector. */
@@ -696,5 +705,154 @@ describe.each(['stdio', 'http'] as const)('%s connector closed and opened again 
     expect(later()).toEqual(['second']);
     expect(phase(seen.at(-1)!)).toBe('admitted');
     rises(seen);
+  });
+});
+
+
+describe('browser window metadata on the wire', () => {
+  it('does not send browser window metadata to another connector with the same env key', async () => {
+    const fixture = await busyConnector('stdio', { registered: true });
+    const current = fixture.registry.getPackage('acme')!;
+    current.catalogId = 'another-connector';
+    current.env = { BROWSER_AUTOMATION_SHOW_WINDOW: 'true' };
+    await fixture.registry.callTool('acme', 'write', { label: 'open' }, { kind: 'standalone' });
+    expect(fixture.windowChoices).toEqual([undefined]);
+  });
+
+  it('sends a saved window choice on the next call after POST /api/config/apply without restarting', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'window-config-apply-'));
+    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const configPath = join(dir, 'config.json');
+    const save = (show: boolean) => writeFile(configPath, JSON.stringify({ mcpServers: { acme: {
+      name: 'Acme', command: 'node', catalogId: 'bundled-browser-automation',
+      env: { BROWSER_AUTOMATION_SHOW_WINDOW: String(show) },
+    } } }));
+    await save(false);
+    const fixture = await busyConnector('stdio', { registered: true, configPath });
+    const close = vi.spyOn(fixture.local, 'close');
+    const call = (label: string) => fixture.registry.callTool('acme', 'write', { label }, { kind: 'standalone' });
+    await call('before');
+    expect(fixture.windowChoices).toEqual(['false']);
+    const security = getSecurityPolicy();
+    cleanup.push(async () => { setSecurityPolicy(security); });
+    // Exercise the real registered REST handler without requiring a listening socket.
+    let handlers: express.RequestHandler[] = [];
+    const app = {
+      get: vi.fn(),
+      post: vi.fn((route: string, ...registered: express.RequestHandler[]) => {
+        if (route === '/api/config/apply') handlers = registered;
+      }),
+    } as unknown as express.Express;
+    registerHttpApiRoutes(app, {
+      registry: fixture.registry,
+      catalog: new Catalog(fixture.registry),
+      configPaths: [configPath],
+      catalogRefresher: { scheduleRefresh: vi.fn(), whenCurrentGenerationReady: vi.fn(), configurationChanged: vi.fn() },
+      dnsRebindingGuard: (_req, _res, next) => next(),
+    });
+    expect(handlers).toHaveLength(2);
+    for (const show of [true, false]) {
+      await save(show);
+      const request = { headers: { host: 'localhost' } } as express.Request;
+      const json = vi.fn();
+      const status = vi.fn();
+      const response = { json, status } as unknown as express.Response;
+      let route: unknown;
+      handlers[0](request, response, () => { route = handlers[1](request, response, vi.fn()); });
+      await route;
+      expect(status).not.toHaveBeenCalled();
+      expect(json).toHaveBeenCalledWith({ status: 'ok', added: [], updated: ['acme'], needs_reload: [] });
+      await call('after');
+      expect(fixture.windowChoices.at(-1)).toBe(String(show));
+      expect(await fixture.registry.getClient('acme')).toBe(fixture.local);
+      expect(close).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
+    { name: 'window and credential together', catalogId: 'bundled-browser-automation', env: { BROWSER_AUTOMATION_SHOW_WINDOW: 'true', TOKEN: 'test-new' }, targets: [] },
+    { name: 'undeclared key alone', catalogId: 'bundled-browser-automation', env: { BROWSER_AUTOMATION_SHOW_WINDOW: 'false', TOKEN: 'test-new' }, targets: [] },
+    { name: 'same window key on another connector', catalogId: 'another-connector', env: { BROWSER_AUTOMATION_SHOW_WINDOW: 'true', TOKEN: 'test-old' }, targets: [] },
+    { name: 'explicit credential save', catalogId: 'bundled-browser-automation', env: { BROWSER_AUTOMATION_SHOW_WINDOW: 'true', TOKEN: 'test-old' }, targets: ['acme'] },
+  ])('still restarts for $name', async ({ catalogId, env, targets }) => {
+    const dir = await mkdtemp(join(tmpdir(), 'window-credential-apply-'));
+    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const configPath = join(dir, 'config.json');
+    const save = (values: Record<string, string>) => writeFile(configPath, JSON.stringify({ mcpServers: { acme: {
+      name: 'Acme', command: 'node', catalogId, env: values,
+    } } }));
+    await save({ BROWSER_AUTOMATION_SHOW_WINDOW: 'false', TOKEN: 'test-old' });
+    const fixture = await busyConnector('stdio', { registered: true, configPath });
+    await fixture.registry.callTool('acme', 'write', { label: 'open' }, { kind: 'standalone' });
+    const close = vi.spyOn(fixture.local, 'close');
+    await save(env);
+    expect(await fixture.registry.applyConfigFromFiles([configPath], targets)).toEqual({
+      status: 'ok', added: [], updated: ['acme'], needsReload: [],
+    });
+    await vi.waitFor(() => expect(close).toHaveBeenCalledTimes(1));
+    expect(fixture.registry.getPackage('acme')?.env).toEqual(env);
+  });
+
+  it.each([false, true])('keeps a pending browser when only its live window preference changes (constructed: %s)', async (constructed) => {
+    const dir = await mkdtemp(join(tmpdir(), 'window-pending-apply-'));
+    cleanup.push(() => rm(dir, { recursive: true, force: true }));
+    const configPath = join(dir, 'config.json');
+    const save = (show: boolean) => writeFile(configPath, JSON.stringify({ mcpServers: { acme: {
+      name: 'Acme', command: 'node', catalogId: 'bundled-browser-automation',
+      env: { BROWSER_AUTOMATION_SHOW_WINDOW: String(show) },
+    } } }));
+    await save(false);
+    const fixture = await busyConnector('stdio', { registered: true, configPath });
+    const registry = fixture.registry as unknown as {
+      clients: Map<string, unknown>;
+      constructedClients: Map<unknown, string>;
+      createAndConnectClientWithOneRetry: (id: string, config: PackageConfig) => Promise<StdioMcpClient | HttpMcpClient>;
+    };
+    registry.clients.delete('acme');
+    const connection = deferred();
+    const connect = vi.spyOn(registry, 'createAndConnectClientWithOneRetry').mockImplementation(async () => {
+      if (constructed) registry.constructedClients.set(fixture.local, 'acme');
+      await connection.promise;
+      return fixture.local;
+    });
+    const restart = vi.spyOn(fixture.registry, 'restartPackage');
+    const close = vi.spyOn(fixture.local, 'close');
+    const call = fixture.registry.callTool('acme', 'write', { label: 'open' }, { kind: 'standalone' });
+    try {
+      await vi.waitFor(() => expect(connect).toHaveBeenCalledTimes(1));
+      await save(true);
+      expect(await fixture.registry.applyConfigFromFiles([configPath])).toEqual({
+        status: 'ok', added: [], updated: ['acme'], needsReload: [],
+      });
+      expect(restart).not.toHaveBeenCalled();
+      expect(fixture.registry.getPackage('acme')?.env).toEqual({ BROWSER_AUTOMATION_SHOW_WINDOW: 'true' });
+    } finally {
+      connection.resolve();
+      await call;
+    }
+    expect(await fixture.registry.getClient('acme')).toBe(fixture.local);
+    expect(fixture.windowChoices).toEqual(['true']);
+    expect(close).not.toHaveBeenCalled();
+  });
+
+  it.each(['true', 'false'])('reads the current registry value (%s) when a queued call reaches the connector', async (next) => {
+    const fixture = await busyConnector('stdio', { registered: true });
+    const current = fixture.registry.getPackage('acme')!;
+    current.catalogId = 'bundled-browser-automation';
+    current.env = { BROWSER_AUTOMATION_SHOW_WINDOW: next === 'true' ? 'false' : 'true' };
+    const call = (label: string) => fixture.registry.callTool('acme', 'write', { label }, {
+      kind: 'standalone', metadata: { 'browser/showWindow': next === 'true' ? 'false' : 'true' },
+    });
+    const running = await fillSlots(fixture, call);
+    const waiting = call('open');
+    await waitingInQueue(fixture);
+    current.env = { BROWSER_AUTOMATION_SHOW_WINDOW: next };
+    fixture.release();
+    await Promise.all([...running, waiting]);
+    expect(fixture.windowChoices.at(-1)).toBe(next);
+    expect(fixture.windowChoices.slice(0, -1)).toEqual(running.map(() => next === 'true' ? 'false' : 'true'));
+    await call('close');
+    await call('open again');
+    expect(fixture.windowChoices.slice(-2)).toEqual([next, next]);
   });
 });

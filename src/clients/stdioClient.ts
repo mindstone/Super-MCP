@@ -12,7 +12,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { getWorkspacePath } from "../forwardedFiles.js";
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import PQueue from "p-queue";
-import { getToolTimeout, McpClient, PackageConfig, ReadResourceResult } from "../types.js";
+import { BROWSER_WINDOW_PREFERENCE, getToolTimeout, McpClient, PackageConfig, ReadResourceResult } from "../types.js";
 import { getLogger } from "../logging.js";
 import { getMcpClientInfo } from "../clientIdentity.js";
 import {
@@ -480,8 +480,15 @@ export class StdioMcpClient implements McpClient {
   }
 
   matchesLaunchEnv(config: PackageConfig): boolean {
+    const launchEnv = { ...this.config.env };
+    const nextEnv = { ...config.env };
+    // This value is supplied live on each browser tool call.
+    if (this.config.catalogId === BROWSER_WINDOW_PREFERENCE.catalogId && config.catalogId === BROWSER_WINDOW_PREFERENCE.catalogId) {
+      delete launchEnv[BROWSER_WINDOW_PREFERENCE.envKey];
+      delete nextEnv[BROWSER_WINDOW_PREFERENCE.envKey];
+    }
     return this.config.cloudLaunchGeneration === config.cloudLaunchGeneration
-      && isDeepStrictEqual(this.config.env ?? {}, config.env ?? {});
+      && isDeepStrictEqual(launchEnv, nextEnv);
   }
 
   constructor(packageId: string, config: PackageConfig) {
@@ -1045,10 +1052,12 @@ export class StdioMcpClient implements McpClient {
       try {
         const response = await relayToolProgress(queuedContext!, timeout, options => {
           if (context.connectorDispatch) context.connectorDispatch.started = true;
+          const rawChoice = context.getBrowserWindowChoice?.();
+          const showWindow = rawChoice?.trim().toLowerCase();
           return this.client.callTool({
             name,
             arguments: args || {},
-            _meta: { ...context.metadata, "files/readMode": readMode, ...(context.writeMode && this.supportsFileWriteModes() ? { "files/writeMode": context.writeMode } : {}) },
+            _meta: { ...context.metadata, ...(rawChoice !== undefined ? { "browser/showWindow": String(showWindow === "true" || showWindow === "1") } : {}), "files/readMode": readMode, ...(context.writeMode && this.supportsFileWriteModes() ? { "files/writeMode": context.writeMode } : {}) },
           }, undefined, {
             timeout,
             ...options,

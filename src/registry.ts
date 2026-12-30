@@ -6,6 +6,7 @@ import * as fs from "fs/promises";
 import * as path from "path";
 import { isDeepStrictEqual } from "util";
 import {
+  BROWSER_WINDOW_PREFERENCE,
   SuperMcpConfig,
   PackageConfig,
   McpClient,
@@ -1198,7 +1199,14 @@ export class PackageRegistry {
         const client = this.clients.get(current.id);
         // A named save can also replace a profile read by the child at startup.
         const staleClient = client && (isTarget || (client instanceof StdioMcpClient ? !client.matchesLaunchEnv(next) : changed));
-        if (staleClient || this.clientPromises.has(current.id)) {
+        const windowOnly = !isTarget && current.catalogId === BROWSER_WINDOW_PREFERENCE.catalogId &&
+          changedKeys.length === 1 && changedKeys[0] === BROWSER_WINDOW_PREFERENCE.envKey &&
+          isDeepStrictEqual({ ...current, env: undefined }, { ...next, env: undefined });
+        const pending = windowOnly ? [...this.constructedClients].find(([, id]) => id === current.id)?.[0] : undefined;
+        // A pre-construction spawn refreshes its config before connecting.
+        const pendingNeedsRestart = this.clientPromises.has(current.id) &&
+          !(windowOnly && (!pending || (pending instanceof StdioMcpClient && pending.matchesLaunchEnv(next))));
+        if (staleClient || pendingNeedsRestart) {
           credentialRestarts.add(current.id);
         }
       } else {
@@ -2358,6 +2366,9 @@ export class PackageRegistry {
           if (dispatchedOn instanceof PackageHomeClient) return await dispatchedOn.callToolFromOrigin(toolId, args, context);
           const config = this.getPackage(packageId)!;
           const prepared = await preflightLocalTool(dispatchedOn, config, toolId, args, context);
+          if (config.catalogId === BROWSER_WINDOW_PREFERENCE.catalogId) {
+            prepared.context.getBrowserWindowChoice = () => this.getPackage(packageId)?.env?.[BROWSER_WINDOW_PREFERENCE.envKey];
+          }
           return await dispatchedOn.callTool(toolId, prepared.args, prepared.context);
         } catch (error) {
           // The SDK rejects a request on a closed client with exactly this, before writing anything.
