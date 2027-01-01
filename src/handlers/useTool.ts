@@ -546,8 +546,8 @@ export interface UseToolCallContext {
   appOutput?: true;
 }
 
-/** Fields only the host may set on an automation call: who made it, and which run is asking. */
-function stripAutomationHostAttribution(args: Record<string, unknown>): Record<string, unknown> {
+/** Fields only the host may set on a call that depends on who is asking: who made it, and which conversation or run asks. */
+function stripHostAttribution(args: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(args).filter(([key]) =>
     key !== "createdBy" && key !== "callerSessionId" && !key.startsWith("__rebel")));
 }
@@ -1848,7 +1848,9 @@ async function handleUseToolImpl(
 
   const automationCreate = /^(?:RebelAutomations__)?rebel_automations_create$/.test(tool_id);
   const automationList = /^(?:RebelAutomations__)?rebel_automations_list$/.test(tool_id);
-  if (automationCreate || automationList) args = stripAutomationHostAttribution(args);
+  // Only the conversation that made a tool may share it, so the model can't name another one.
+  const shareTool = /^(?:RebelMcpConnectors__)?rebel_mcp_share_tool$/.test(tool_id);
+  if (automationCreate || automationList || shareTool) args = stripHostAttribution(args);
 
   // Validate arguments unconditionally (before checking dry_run).
   //
@@ -1955,7 +1957,7 @@ async function handleUseToolImpl(
     repairCrumbs.push(...keyCrumbs);
     const { breadcrumbs: coerceCrumbs } = coerceArgsToSchema(repaired, schema);
     repairCrumbs.push(...coerceCrumbs);
-    if (automationCreate || automationList) repaired = stripAutomationHostAttribution(repaired);
+    if (automationCreate || automationList || shareTool) repaired = stripHostAttribution(repaired);
 
     if (repairCrumbs.length > 0) {
       const reValidation = validator.validate(schema, repaired, { package_id, tool_id });
@@ -2236,13 +2238,13 @@ async function handleUseToolImpl(
         ...(batch ? { items: args.items.map((item: unknown) => isRecord(item) ? stamp(item) : item) } : {}),
       };
     }
-    if (automationList) {
-      args = stripAutomationHostAttribution(args);
+    if (automationList || shareTool) {
+      args = stripHostAttribution(args);
       // The list marks this run as the caller's own, so a scheduled run never reads itself as another run in progress.
       if (context?.callerSessionId) args.callerSessionId = context.callerSessionId;
     }
     if (automationCreate) {
-      args = stripAutomationHostAttribution(args);
+      args = stripHostAttribution(args);
       if (context?.callerSessionId && context.callerSurface) {
         args.createdBy = {
           conversationId: context.callerSessionId,

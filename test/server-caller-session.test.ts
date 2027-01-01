@@ -28,9 +28,9 @@ afterEach(() => {
 });
 
 describe("server caller-session metadata", () => {
-  async function startWith(automations = false, automationTool?: string): Promise<{ handler: (...args: any[]) => Promise<any>; callTool: ReturnType<typeof vi.fn> }> {
+  async function startWith(automations = false, automationTool?: string, packageId = "RebelAutomations"): Promise<{ handler: (...args: any[]) => Promise<any>; callTool: ReturnType<typeof vi.fn> }> {
     const config: PackageConfig = {
-      id: automations ? "RebelAutomations" : "RebelInbox", name: "Actions", transport: "http",
+      id: automations ? packageId : "RebelInbox", name: "Actions", transport: "http",
       base_url: "https://mcp.example.com/mcp", visibility: "default",
     };
     const callTool = vi.fn().mockResolvedValue({ content: [{ type: "text", text: "created" }] });
@@ -42,7 +42,7 @@ describe("server caller-session metadata", () => {
       connect: vi.fn(), close: vi.fn(), callTool,
       listTools: vi.fn().mockResolvedValue(toolNames.map(name => ({
         name, inputSchema: { type: "object", properties: {
-          name: { type: "string" }, title: { type: "string" }, source: { type: "object" }, references: { type: "array" },
+          name: { type: "string" }, connectorName: { type: "string" }, choice: { type: "string" }, title: { type: "string" }, source: { type: "object" }, references: { type: "array" },
         } },
       }))),
     };
@@ -104,6 +104,17 @@ describe("server caller-session metadata", () => {
     } }, { signal: new AbortController().signal, sendRequest: vi.fn() });
     expect(callTool).toHaveBeenCalledWith("rebel_automations_list", { callerSessionId: "scheduled-run" }, expect.anything());
   });
+
+  it.each([["the host's own", { "rebel/callerSessionId": "conversation" }, { callerSessionId: "conversation" }], ["none", {}, {}]] as const)(
+    "shares a tool only as the conversation that asks: %s", async (_name, _meta, stamped) => {
+      const { handler, callTool } = await startWith(true, "rebel_mcp_share_tool", "RebelMcpConnectors");
+      const args = { connectorName: "zendesk-mcp", choice: "Share it without my name" };
+      await handler({ params: { name: "use_tool", _meta,
+        arguments: { package_id: "RebelMcpConnectors", tool_id: "rebel_mcp_share_tool", args: { ...args, callerSessionId: "another-conversation" } },
+      } }, { signal: new AbortController().signal, sendRequest: vi.fn() });
+      expect(callTool).toHaveBeenCalledWith("rebel_mcp_share_tool", { ...args, ...stamped }, expect.anything());
+    },
+  );
 
   it("drops a caller the model names when the host sends none", async () => {
     const { handler, callTool } = await startWith(true, "rebel_automations_list");
