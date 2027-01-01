@@ -33,7 +33,9 @@ const UseToolsInputSchema = z.object({
     ),
     fields: z.array(pointerSchema).optional().describe(
       'Return only these selected pointers. Missing selections are explicit, distinct from real null; '
-      + 'missing mapped positions stay null with their concrete missing pointers listed. If selection '
+      + 'missing mapped positions stay null with their concrete missing pointers listed. `omitted` names '
+      + 'the fields beside your selections that you did not select: a next-page token among them can mean '
+      + 'the list is not complete. If selection '
       + 'is unavailable, return projection_unavailable without the unprojected body. Omit for ordinary output.',
     ),
   }).strict()).min(1).max(20).describe('1–20 declared calls, with unique IDs. The host validates the complete batch before dispatch.'),
