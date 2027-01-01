@@ -726,7 +726,7 @@ Use detail="lite" for lightweight browsing (names + descriptions only), or detai
           },
           {
             name: "use_tool",
-            description: "Execute a specific tool from a package. First use list_tool_packages to find packages, then get_tool_details to get the schema, then use this to execute. The args must match the tool's schema exactly, including casing and underscores.",
+            description: "Execute a specific tool from a package. First use list_tool_packages to find packages, then get_tool_details to get the schema, then use this to execute. The args must match the tool's schema exactly, including casing and underscores. A tool that creates, sends or changes something does it for real, often with no approval card. When the person wants only a preview, or wants to approve first, don't call it: make the preview yourself, from what they asked for and anything you need to read, and show it to them.",
             inputSchema: {
               type: "object",
               properties: {
