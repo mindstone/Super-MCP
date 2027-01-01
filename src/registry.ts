@@ -1903,10 +1903,11 @@ export class PackageRegistry {
         return { kind: "auth_required", client, error };
       }
       if (health === "error") {
+        logger.warn("Connector failed its health check", { package_id: packageId });
         return {
           kind: "transient_failure",
           failureClass: "transport_error",
-          error: new Error(`MCP package '${packageId}' failed its health check`),
+          error: new Error(`${config.name ?? "This connection"} connected but isn't responding properly. Rebel will try loading the tools again. If it keeps happening, turn the connector off and back on in Settings → Connectors.`),
         };
       }
       return { kind: "connected", client };
@@ -2703,7 +2704,8 @@ export class PackageRegistry {
     if (this.isPackageHomed(packageId)) {
       client = new PackageHomeClient(config, home!);
     } else if (config.transport === "stdio") {
-      client = new StdioMcpClient(packageId, config);
+      const preferInstalled = npxTarget !== null && this.npxInstalls.canPreferInstalled(npxTarget);
+      client = new StdioMcpClient(packageId, config, { preferInstalled });
     } else {
       // Ambient-port coherence (REBEL-7F9 Stage 2c, recall#1 F9): pass the
       // persisted DCR client's callback port through instead of defaulting

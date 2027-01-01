@@ -4,8 +4,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Catalog } from "../src/catalog.js";
 import { CatalogRefresher } from "../src/catalogRefresher.js";
+import { handleListTools } from "../src/handlers/listTools.js";
 import { PackageRegistry } from "../src/registry.js";
-import { NpxInstallGuard, type NpxRunResult } from "../src/clients/npxInstallGuard.js";
+import { NpxInstallGuard, npxInstallTarget, type NpxRunResult } from "../src/clients/npxInstallGuard.js";
 import type { ConnectOutcome, McpClient, PackageConfig } from "../src/types.js";
 
 vi.mock("../src/logging.js", () => ({
@@ -31,22 +32,29 @@ function client(): McpClient {
   };
 }
 
-/** A guard whose npx runs end only when the test says, with what the test says. */
+/** A guard whose installs end only when the test says, with what the test says. `started` has every run, local checks too. */
 function controlledGuard() {
   const runs: Array<(result: Partial<NpxRunResult>) => void> = [];
+  const started: Array<"local" | "install"> = [];
   const guard = new NpxInstallGuard({
     platform: "linux",
-    run: () => ({
-      done: new Promise<NpxRunResult>((resolve) => {
-        runs.push((result) => resolve({ exitCode: 0, stdout: "", stderr: "", ...result }));
-      }),
-    }),
+    run: (_target, args) => {
+      const local = args.includes("--offline");
+      started.push(local ? "local" : "install");
+      return {
+        done: local
+          ? Promise.resolve({ exitCode: 1, stdout: "", stderr: "npm error code ENOTCACHED" })
+          : new Promise<NpxRunResult>((resolve) => {
+            runs.push((result) => resolve({ exitCode: 0, stdout: "", stderr: "", ...result }));
+          }),
+      };
+    },
   });
-  return { guard, runs };
+  return { guard, runs, started };
 }
 
 function setup() {
-  const { guard, runs } = controlledGuard();
+  const { guard, runs, started } = controlledGuard();
   const registry = new PackageRegistry({ packages: [PACKAGE] }, { npxInstalls: guard });
   const connect = vi
     .spyOn(registry as unknown as { createAndConnectClient(): Promise<ConnectOutcome | McpClient> }, "createAndConnectClient")
@@ -55,7 +63,7 @@ function setup() {
   const refresher = new CatalogRefresher(catalog, registry, { concurrency: 1, now: () => Date.now(), random: () => 0.5 });
   catalog.setRefreshController(refresher);
   refresher.start();
-  return { guard, runs, registry, connect, catalog, refresher };
+  return { guard, runs, started, registry, connect, catalog, refresher };
 }
 
 async function settle(): Promise<void> {
@@ -126,10 +134,37 @@ describe("npx connector install, as the catalog sees it", () => {
     await refresher.dispose();
   });
 
+  it("carries a failed install's sentence in its own field, and nothing there for any other failed start", async () => {
+    const { runs, connect, registry, catalog, refresher } = setup();
+    const listTools = () => handleListTools({ package_id: PACKAGE.id }, catalog, null, registry);
+    refresher.scheduleRefresh(PACKAGE.id);
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    runs[0]({ exitCode: 1, stderr: "npm error code ENOTFOUND\nnpm error network request failed" });
+    await vi.waitFor(() => expect(catalog.getPackageStatus(PACKAGE.id)).toBe("error"));
+    await expect(listTools()).rejects.toMatchObject({
+      data: { package_id: PACKAGE.id, status: "error", install_failure: expect.stringMatching(/^This connection couldn't be set up: .*offline.*turn the connector off and back on/) },
+    });
+
+    // The install now works, but the connector itself fails to start.
+    connect.mockRejectedValue(new Error("spawn /home/sam/bin/calendar ENOENT"));
+    const reconnect = refresher.refreshNow(PACKAGE.id, { reason: "restart", forceReconnect: true });
+    await vi.waitFor(() => expect(runs).toHaveLength(2));
+    runs[1]({ stdout: "/usr/bin\n" });
+    await reconnect;
+    await vi.waitFor(() => expect(catalog.getPackageError(PACKAGE.id)).toMatch(/ENOENT/));
+    const other = await listTools().catch((error: unknown) => error as { data: object });
+    expect(other).toMatchObject({ data: { status: "error" } });
+    expect(other.data).not.toHaveProperty("install_failure");
+    await refresher.dispose();
+  });
+
   it("answers a probe while installing as a refresh in progress, so callers keep waiting", async () => {
-    const { runs, refresher } = setup();
+    const { guard, runs, started, refresher } = setup();
     await expect(refresher.probeNow(PACKAGE.id)).resolves.toEqual({ status: "not_ready", reason: "refresh_in_progress" });
-    expect(runs).toHaveLength(1);
+    expect(guard.state(npxInstallTarget(PACKAGE)!)).toBe("installing");
+    // The local check comes first, so the install may start just after the answer.
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    expect(started).toEqual(["local", "install"]);
     await refresher.dispose();
   });
 });

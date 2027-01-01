@@ -316,6 +316,26 @@ describe('filesystem connector allowed-directory supply', () => {
       expect(getConstructedArgs()).toEqual([...args, workspace, declared]);
     });
 
+    it('appends defaults when the installed version is preferred (FOX-13927)', async () => {
+      const workspace = createDirectory('workspace-prefer-installed');
+      const declared = createDirectory('declared-prefer-installed');
+      process.env.REBEL_WORKSPACE_PATH = workspace;
+      process.env.REBEL_ALLOWED_SYMLINK_ROOTS = JSON.stringify([declared]);
+      const args = ['-y', `${PKG}@2026.7.10`];
+      const config: PackageConfig = {
+        id: 'filesystem-fixture', name: 'Filesystem Fixture', transport: 'stdio', command: 'npx', args, visibility: 'default',
+      };
+      const client = new StdioMcpClient(config.id, config, { preferInstalled: true });
+      mocks.transportCtor.mockClear();
+
+      await client.connect();
+
+      expect(getConstructedArgs()).toEqual([...args, workspace, declared]);
+      expect(mocks.transportCtor.mock.calls[0]?.[0]).toMatchObject({ env: { npm_config_prefer_offline: 'true' } });
+      expect(config).toMatchObject({ args: ['-y', `${PKG}@2026.7.10`] });
+      expect(config.env).toBeUndefined();
+    });
+
     it('accepts an absolute npx command whose basename matches', async () => {
       const binDirectory = createDirectory('absolute-npx-bin');
       const command = path.join(binDirectory, process.platform === 'win32' ? 'npx.cmd' : 'npx');

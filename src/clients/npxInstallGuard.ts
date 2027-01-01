@@ -10,6 +10,10 @@
  * elsewhere, a failure the guard can't read) starts the connector as configured, exactly as before.
  * One run per install folder at a time: every start of the same package joins it, so two starts never clear each
  * other's install, and nothing is cleared while an install of it is still running.
+ *
+ * FOX-13927: npm asks its registry about even an exactly pinned, installed version, and its retries outlast a connect.
+ * So an exact version is first looked for with npm's local check, which can't install: an install from npm's cache
+ * alone can lack a native part and still look complete. Only what it doesn't find ready asks the registry.
  */
 // Every program that compiles this file (super-mcp's own and Rebel's root ones) needs these types with it.
 /// <reference path="../cross-spawn.d.ts" />
@@ -34,6 +38,9 @@ const QUIET_FLAGS = new Set(["-q", "--quiet"]);
 // A registry package name with an optional version, range or tag. Anything else (a path, a git or tarball address,
 // a shell character) is left alone: the guard only ever passes a spec that npm reads the same way on every shell.
 const REGISTRY_SPEC = /^(?:@[a-z0-9][a-z0-9._~-]*\/)?[a-z0-9][a-z0-9._~-]*(?:@[A-Za-z0-9.+_~^<>=-]+)?$/;
+
+/** `1.2.3`, `1.2.3-beta.1`, `1.2.3+build`: never a range, partial version or tag, which can mean a newer version. */
+const EXACT_VERSION = /@\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 export interface NpxInstallTarget {
   /** The package spec as configured, e.g. `@scope/name@1.2.3`. */
@@ -81,16 +88,17 @@ export type NpxInstallFailure = "offline" | "network_blocked" | "too_slow" | "re
 const FAILURE_MESSAGES: Record<NpxInstallFailure, string> = {
   offline:
     "This connection couldn't be set up: its program couldn't be downloaded, because this computer seems to be " +
-    "offline. Check the internet connection, then reconnect it.",
+    "offline. Check the internet connection, then turn the connector off and back on in Settings → Connectors.",
   network_blocked:
     "This connection couldn't be set up: the network refused the download of its program. A company network or " +
-    "proxy may be blocking the npm registry (registry.npmjs.org); ask IT to allow it, then reconnect.",
+    "proxy may be blocking the npm registry (registry.npmjs.org); ask IT to allow it, then turn the connector " +
+    "off and back on in Settings → Connectors.",
   too_slow:
     "This connection couldn't be set up: downloading its program took longer than two minutes. It starts by " +
-    "itself once the download finishes; if it doesn't, reconnect it.",
+    "itself once the download finishes; if it doesn't, turn the connector off and back on in Settings → Connectors.",
   repair_failed:
-    "This connection couldn't be set up: its program's install is damaged and couldn't be repaired. Reconnect it " +
-    "to try again.",
+    "This connection couldn't be set up: its program's install is damaged and couldn't be repaired. Turn the " +
+    "connector off and back on in Settings → Connectors to try again.",
 };
 
 export class NpxInstallError extends Error {
@@ -163,6 +171,11 @@ export const spawnNpx: NpxRunner = (target, args) => {
 export function probeArgs(spec: string, platform: NodeJS.Platform = process.platform): string[] {
   const node = platform === "win32" ? '"%NODE%"' : '"$NODE"';
   return ["--yes", `--package=${spec}`, "--call", `${node} -p process.env.PATH`];
+}
+
+/** The same question answered from this computer only: it never asks the registry and never installs. */
+function localCheckArgs(spec: string, platform: NodeJS.Platform): string[] {
+  return ["--offline", "--yes=false", ...probeArgs(spec, platform).slice(1)];
 }
 
 /**
@@ -326,6 +339,11 @@ export class NpxInstallGuard {
     return this.entries.get(this.key(target))?.state ?? "unknown";
   }
 
+  /** Exactly this version is installed, so npx may start it without asking the registry first. */
+  canPreferInstalled(target: NpxInstallTarget): boolean {
+    return EXACT_VERSION.test(target.spec) && this.state(target) === "ready";
+  }
+
   /** The failure that ended the last run, while the guard still holds it. */
   failure(target: NpxInstallTarget): NpxInstallError | undefined {
     return this.entries.get(this.key(target))?.error;
@@ -382,7 +400,8 @@ export class NpxInstallGuard {
     // A slow run from before still owns the folder: wait for it, then look again.
     await this.lingering.get(this.key(target));
     const started = Date.now();
-    const first = await this.probe(target);
+    let first: ProbeResult = EXACT_VERSION.test(target.spec) ? await this.probe(target, true) : { kind: "unguarded" };
+    if (first.kind === "unguarded") first = await this.probe(target);
     if (first.kind === "failed") throw first.error;
     if (first.kind !== "broken") return this.finish(target, first.kind, started, false);
 
@@ -416,8 +435,9 @@ export class NpxInstallGuard {
     return state;
   }
 
-  private async probe(target: NpxInstallTarget): Promise<ProbeResult> {
-    const run = this.run(target, probeArgs(target.spec, this.platform));
+  /** With `local`, npm's local check: "unguarded" when that didn't settle it (not installed is ordinary, so no log). */
+  private async probe(target: NpxInstallTarget, local = false): Promise<ProbeResult> {
+    const run = this.run(target, (local ? localCheckArgs : probeArgs)(target.spec, this.platform));
     let timer: ReturnType<typeof setTimeout> | undefined;
     const slow = new Promise<"slow">((resolve) => {
       timer = setTimeout(() => resolve("slow"), this.budgetMs);
@@ -434,6 +454,7 @@ export class NpxInstallGuard {
       });
       return { kind: "failed", error: new NpxInstallError("too_slow") };
     }
+    if (local && result.exitCode !== 0) return { kind: "unguarded" };
     const binFolder = installBinFolder(result.stdout, target, this.platform);
     if (binFolder) {
       // npm may have named the folder and still failed (a half-installed one it couldn't use): that's repairable.
@@ -441,6 +462,7 @@ export class NpxInstallGuard {
       if (!inspection.ready) return { kind: "broken", binFolder, missing: inspection.missing };
       if (result.exitCode === 0) return { kind: "ready" };
     }
+    if (local) return { kind: "unguarded" };
     const detail = withoutHome(result.stderr.slice(-400));
     if (result.exitCode !== 0) {
       const failure = networkFailure(result.stderr);

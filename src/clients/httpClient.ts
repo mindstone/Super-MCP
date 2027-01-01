@@ -916,7 +916,7 @@ export class HttpMcpClient implements McpClient {
     let timer: ReturnType<typeof setTimeout>;
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(
-        () => reject(new Error(`Connection timed out after ${timeoutMs}ms for package '${this.packageId}'`)),
+        () => reject(Object.assign(new Error(`Connection timed out after ${timeoutMs}ms for package '${this.packageId}'`), { code: "ETIMEDOUT" })),
         timeoutMs
       );
     });

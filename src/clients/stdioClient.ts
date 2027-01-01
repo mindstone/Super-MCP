@@ -491,7 +491,7 @@ export class StdioMcpClient implements McpClient {
       && isDeepStrictEqual(launchEnv, nextEnv);
   }
 
-  constructor(packageId: string, config: PackageConfig) {
+  constructor(packageId: string, config: PackageConfig, private readonly options: { preferInstalled?: boolean } = {}) {
     this.packageId = packageId;
     this.config = config;
     
@@ -736,6 +736,9 @@ export class StdioMcpClient implements McpClient {
     if (rebelRootsTrimmed && this.config.catalogId === 'openai-image-generation') {
       mergedEnv = { ...(mergedEnv ?? {}), MCP_ALLOWED_SYMLINK_ROOTS: rebelRootsTrimmed };
     }
+
+    // Exactly this version is installed (npxInstallGuard), so npx needn't ask the npm registry about it first.
+    if (this.options.preferInstalled) mergedEnv = { ...mergedEnv, npm_config_prefer_offline: "true" };
 
     const filesystemInvocation = inspectFilesystemInvocation(this.config);
     let commandLabel = "configured executable";

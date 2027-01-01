@@ -1,17 +1,15 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { Catalog } from '../src/catalog.js';
-import type { PackageRegistry } from '../src/registry.js';
+import { CatalogRefresher } from '../src/catalogRefresher.js';
+import { HttpMcpClient } from '../src/clients/httpClient.js';
+import { PackageRegistry } from '../src/registry.js';
 import type { PackageConfig, McpClient } from '../src/types.js';
 
 // Suppress logger output during tests
-vi.mock('../src/logging.js', () => ({
-  getLogger: () => ({
-    info: vi.fn(),
-    warn: vi.fn(),
-    error: vi.fn(),
-    debug: vi.fn(),
-  }),
-}));
+const logger = vi.hoisted(() => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }));
+vi.mock('../src/logging.js', () => ({ getLogger: () => logger }));
 
 /** Create a minimal mock McpClient whose connect/listTools reject with the given error. */
 function createFailingClient(error: Error): McpClient {
@@ -215,5 +213,141 @@ describe('Catalog error detection: localhost ECONNREFUSED', () => {
     expect(catalog.getPackageError('beeper')).toBe(
       "Beeper isn't running. Open Beeper on your computer and try again."
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Timeouts (FOX-13927): plain words for the person, the raw text for the log
+// ---------------------------------------------------------------------------
+
+describe('Catalog error detection: timeouts', () => {
+  const PLAIN = 'Calendar took too long to respond. Rebel will try loading the tools again. If it keeps happening, turn the connector off and back on in Settings → Connectors.';
+  let server: Server | undefined;
+  let refresher: CatalogRefresher | undefined;
+  let openRegistry: PackageRegistry | undefined;
+
+  beforeEach(() => {
+    logger.error.mockClear();
+    logger.warn.mockClear();
+  });
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    await refresher?.dispose();
+    await openRegistry?.closeAll();
+    server?.closeAllConnections();
+    server?.close();
+    refresher = server = openRegistry = undefined;
+  });
+
+  /** Refreshes for real, and returns the text the failure was logged with. */
+  async function refresh(registry: PackageRegistry, refreshTimeoutMs?: number) {
+    openRegistry = registry;
+    const catalog = new Catalog(registry);
+    refresher = new CatalogRefresher(catalog, registry, { refreshTimeoutMs });
+    refresher.start();
+    await refresher.refreshNow('calendar', { reason: 'explicit' });
+    const logged = logger.error.mock.calls.find(([message]) => message === 'Failed to refresh package catalog')?.[1];
+    return { catalog, logged: logged?.error as string };
+  }
+
+  function expectPlainAndRetried(catalog: Catalog, text = PLAIN) {
+    expect(catalog.getPackageStatus('calendar')).toBe('error');
+    expect(catalog.getPackageError('calendar')).toBe(text);
+    // "Rebel will try loading the tools again" is true: the next try is booked.
+    expect(catalog.getRetryHint('calendar', Date.now()).retryAt).toBeGreaterThan(Date.now());
+  }
+
+  const stdioPkg: PackageConfig = {
+    id: 'calendar', name: 'Calendar', transport: 'stdio', visibility: 'default',
+    command: process.execPath, args: ['-e', 'setInterval(() => {}, 1000)'],
+  };
+
+  /** Connects like a real connector; `onList` is what it does with listing number `lists`. */
+  const connectorThat = (onList: string): PackageConfig => ({
+    ...stdioPkg,
+    args: ['-e', `
+      let lists = 0;
+      require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+        const { id, method, params } = JSON.parse(line);
+        const reply = (body) => console.log(JSON.stringify({ jsonrpc: '2.0', id, ...body }));
+        if (method === 'initialize') reply({ result: {
+          protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'calendar', version: '1' },
+        } });
+        if (method === 'tools/list') { lists += 1; ${onList} }
+      });`],
+  });
+
+  it('a connector start that outlasts the connect limit', async () => {
+    vi.stubEnv('SUPER_MCP_CONNECT_TIMEOUT_MS', '150');
+    const registry = new PackageRegistry({ packages: [stdioPkg] });
+    const { catalog, logged } = await refresh(registry);
+    expectPlainAndRetried(catalog);
+    expect(logged).toBe("MCP client connect timed out after 150ms for package 'calendar'");
+  }, 20_000);
+
+  it('a connector that connects, then stops answering when asked for its tools', async () => {
+    vi.stubEnv('SUPER_MCP_LIST_TOOLS_TIMEOUT', '1000');
+    // It answers the health check's listing; the listing after that never gets an answer.
+    const registry = new PackageRegistry({ packages: [connectorThat('if (lists === 1) reply({ result: { tools: [] } });')] });
+    const { catalog, logged } = await refresh(registry);
+    expectPlainAndRetried(catalog);
+    expect(logged).toBe('MCP error -32001: Request timed out');
+  }, 20_000);
+
+  it('a connector that connects, then never answers its first listing', async () => {
+    vi.stubEnv('SUPER_MCP_LIST_TOOLS_TIMEOUT', '1000');
+    const registry = new PackageRegistry({ packages: [connectorThat('')] });
+    const { catalog } = await refresh(registry);
+    expectPlainAndRetried(catalog, "Calendar connected but isn't responding properly. Rebel will try loading the tools again. If it keeps happening, turn the connector off and back on in Settings → Connectors.");
+    expect(logger.warn).toHaveBeenCalledWith('Connector failed its health check', { package_id: 'calendar' });
+  }, 20_000);
+
+  it("keeps a server's own words when it answers with the timeout code for something else", async () => {
+    const registry = new PackageRegistry({ packages: [connectorThat(
+      "reply(lists === 1 ? { result: { tools: [] } } : { error: { code: -32001, message: 'Session not found' } });",
+    )] });
+    const { catalog } = await refresh(registry);
+    expectPlainAndRetried(catalog, 'MCP error -32001: Session not found');
+  }, 20_000);
+
+  it('a refresh that outlasts its own limit', async () => {
+    const registry = new PackageRegistry({ packages: [stdioPkg] });
+    vi.spyOn(registry, 'connectForCatalog').mockReturnValue(new Promise(() => undefined));
+    const { catalog, logged } = await refresh(registry, 50);
+    expectPlainAndRetried(catalog);
+    expect(logged).toBe('Catalog refresh timed out after 50ms');
+  }, 20_000);
+
+  it('an HTTP connector whose server never answers, whose error the registry wraps', async () => {
+    server = createServer(() => undefined);
+    await new Promise<void>((resolve) => server!.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    const config: PackageConfig = {
+      id: 'calendar', name: 'Calendar', transport: 'http', visibility: 'default', base_url: `http://127.0.0.1:${port}/api`,
+    };
+    const registry = new PackageRegistry({ packages: [config] });
+    // The client and the registry have the same limit, so either can fire first. Here it is the client's.
+    vi.spyOn(registry as unknown as { createAndConnectClient(): Promise<unknown> }, 'createAndConnectClient')
+      .mockImplementation(async () => {
+        vi.stubEnv('SUPER_MCP_CONNECT_TIMEOUT_MS', '150');
+        const client = new HttpMcpClient('calendar', config);
+        const error: unknown = await client.connect().then(() => undefined, (reason: unknown) => reason);
+        await client.close();
+        return { kind: 'transient_failure', failureClass: 'timeout', error };
+      });
+    const { catalog, logged } = await refresh(registry);
+    expectPlainAndRetried(catalog);
+    expect(logged).toContain("Failed to connect to MCP package 'calendar'");
+    expect(logged).toContain("Original error: Connection timed out after 150ms for package 'calendar'");
+  }, 20_000);
+
+  it('names no connector when its configuration is gone', () => {
+    const catalog = new Catalog(createMockRegistry(undefined, new Error('unused')));
+    const error = Object.assign(new Error('Catalog refresh timed out after 65000ms'), { code: 'ETIMEDOUT' });
+    expect(catalog.categorizeError('calendar', error)).toEqual({
+      status: 'error',
+      lastError: 'This connection took too long to respond. Rebel will try loading the tools again. If it keeps happening, turn the connector off and back on in Settings → Connectors.',
+      logError: 'Catalog refresh timed out after 65000ms',
+    });
   });
 });

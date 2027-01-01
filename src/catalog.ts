@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { ErrorCode } from "@modelcontextprotocol/sdk/types.js";
 import {
   PackageConfig,
   CatalogStatus,
@@ -920,9 +921,17 @@ export class Catalog implements CatalogView {
     }
 
     const homeFailure = homeFailureOf(error);
+    // The registry wraps an HTTP connector's timeout, so its code is on the original failure.
+    const underlying = (error as { originalError?: unknown } | null)?.originalError ?? error;
+    const code = (underlying as { code?: unknown } | null)?.code;
+    // Servers also answer with the SDK's timeout code for other failures, such as "Session not found".
+    const timedOut = code === "ETIMEDOUT" ||
+      (code === ErrorCode.RequestTimeout && rawMessage.includes("Request timed out"));
     return {
       status: "error",
-      lastError: message,
+      lastError: timedOut
+        ? `${pkg?.name ?? "This connection"} took too long to respond. Rebel will try loading the tools again. If it keeps happening, turn the connector off and back on in Settings → Connectors.`
+        : message,
       logError: oauthErrorLogText(error, message),
       ...(homeFailure && { homeFailure }),
     };

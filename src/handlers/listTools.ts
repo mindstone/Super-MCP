@@ -104,7 +104,12 @@ export async function handleListTools(
     throw {
       code: ERROR_CODES.PACKAGE_UNAVAILABLE,
       message: `Package '${package_id}' is unavailable: ${reason}`,
-      data: { package_id, status: packageStatus },
+      data: {
+        package_id,
+        status: packageStatus,
+        // The install guard's reasons are written for people, so Settings may show this one as it is.
+        ...(catalog.getPackageDiagnostics(package_id).lastErrorClass === "install_failed" && { install_failure: reason }),
+      },
     };
   }
   if (packageStatus === "connecting") {

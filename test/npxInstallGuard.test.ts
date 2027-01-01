@@ -136,7 +136,114 @@ describe("inspectInstall", () => {
 });
 
 describe("NpxInstallGuard", () => {
-  const options = (run: ReturnType<typeof runner>["run"]) => ({ run, platform: "linux" as const });
+  // Unless a test says otherwise, npm's local check finds nothing installed, so `run` sees only the runs that may
+  // ask the registry.
+  const notInstalled: NpxRunResult = { exitCode: 1, stdout: "", stderr: "npm error code ENOTCACHED" };
+  const options = (run: ReturnType<typeof runner>["run"]) => ({
+    platform: "linux" as const,
+    run: (npxTarget: NpxInstallTarget, args: string[]) => args.includes("--offline")
+      ? { done: Promise.resolve(notInstalled) }
+      : run(npxTarget, args),
+  });
+
+  // It must be unable to install: an install from npm's cache alone can lack parts and still look complete.
+  const localArgs = ["--offline", "--yes=false", `--package=${SPEC}`, "--call", '"$NODE" -p process.env.PATH'];
+
+  it("starts an installed exact version without asking the registry (FOX-13927)", async () => {
+    install();
+    const { run, calls } = runner([() => ({ stdout: pathOutput() })]);
+    const guard = new NpxInstallGuard({ run, platform: "linux" });
+    await guard.ensure(target());
+    expect(calls).toEqual([localArgs]);
+    expect(guard.canPreferInstalled(target())).toBe(true);
+  });
+
+  it("asks the same on Windows, in that shell's words", async () => {
+    const { run, calls } = runner([() => ({ exitCode: 1 }), () => ({ exitCode: 1 })]);
+    await new NpxInstallGuard({ run, platform: "win32" }).ensure(target());
+    expect(calls).toEqual([
+      ["--offline", "--yes=false", `--package=${SPEC}`, "--call", '"%NODE%" -p process.env.PATH'],
+      probeArgs(SPEC, "win32"),
+    ]);
+  });
+
+  it.each(["ENOTCACHED", "ETARGET", "npx canceled due to missing packages and no YES option"])(
+    "installs from the registry, as before, when the local check says %s",
+    async (stderr) => {
+      const { run, calls } = runner([
+        () => ({ exitCode: 1, stderr }),
+        () => { install(); return { stdout: pathOutput() }; },
+      ]);
+      const guard = new NpxInstallGuard({ run, platform: "linux" });
+      await guard.ensure(target());
+      expect(calls).toEqual([localArgs, probeArgs(SPEC, "linux")]);
+      expect(guard.canPreferInstalled(target())).toBe(true);
+    },
+  );
+
+  it("reinstalls a half-made install from the registry, never from npm's cache alone", async () => {
+    install({ link: false });
+    const { run, calls } = runner([
+      () => ({ stdout: pathOutput() }),
+      () => { install(); return { stdout: pathOutput() }; },
+    ]);
+    const removed: string[] = [];
+    const guard = new NpxInstallGuard({
+      run,
+      platform: "linux",
+      removeFolder: async (folder) => { removed.push(folder); fs.rmSync(folder, { recursive: true, force: true }); },
+    });
+    await guard.ensure(target());
+    expect(removed).toEqual([path.join(cache, "_npx", HASH)]);
+    expect(calls).toEqual([localArgs, probeArgs(SPEC, "linux")]);
+    expect(guard.state(target())).toBe("ready");
+  });
+
+  it("starts no second run while a slow local check is alive, and is ready once that ends well", async () => {
+    vi.useFakeTimers();
+    try {
+      install();
+      let finish!: () => void;
+      const { run, calls } = runner([
+        () => new Promise((resolve) => { finish = () => resolve({ stdout: pathOutput() }); }),
+        () => ({ stdout: pathOutput() }),
+      ]);
+      const removeFolder = vi.fn();
+      const guard = new NpxInstallGuard({ run, platform: "linux", budgetMs: 1_000, removeFolder });
+      const late = vi.fn();
+      guard.onLateReady(late);
+      const failure = guard.ensure(target()).then(() => undefined, (error: unknown) => error);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(calls).toEqual([localArgs]);
+      expect(await failure).toMatchObject({ failure: "too_slow" });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(calls).toEqual([localArgs]);
+      finish();
+      await vi.waitFor(() => expect(late).toHaveBeenCalledWith(guard.key(target())));
+      expect(guard.state(target())).toBe("ready");
+      expect(guard.canPreferInstalled(target())).toBe(true);
+      expect(calls).toEqual([localArgs]);
+      expect(removeFolder).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["@acme/tool", "@acme/tool@latest", "@acme/tool@^1.2.3", "@acme/tool@1.2", "@acme/tool@1.x", "@acme/tool@1.2.3-rc..1", "@acme/tool@1.2.3-rc.1+a+b"])(
+    "keeps asking the registry about %s, which can mean a newer version",
+    async (spec) => {
+      const moving = npxInstallTarget({ command: "npx", args: ["-y", spec] })!;
+      const folder = path.join(cache, "_npx", moving.hash, "node_modules");
+      fs.mkdirSync(path.join(folder, "@acme", "tool"), { recursive: true });
+      fs.writeFileSync(path.join(folder, "@acme", "tool", "package.json"), JSON.stringify({ name: "@acme/tool" }));
+      const { run, calls } = runner([() => ({ stdout: `${path.join(folder, ".bin")}:/usr/bin\n` })]);
+      const guard = new NpxInstallGuard({ run, platform: "linux" });
+      await guard.ensure(moving);
+      expect(calls).toEqual([probeArgs(spec, "linux")]);
+      expect(guard.state(moving)).toBe("ready");
+      expect(guard.canPreferInstalled(moving)).toBe(false);
+    },
+  );
 
   it("leaves a good install alone", async () => {
     install();
@@ -170,15 +277,18 @@ describe("NpxInstallGuard", () => {
   it("runs once for starts that come together", async () => {
     install();
     let finish!: () => void;
-    const { run } = runner([() => new Promise((resolve) => { finish = () => resolve({ stdout: pathOutput() }); })]);
-    const guard = new NpxInstallGuard(options(run));
+    const { run, calls } = runner([
+      () => notInstalled,
+      () => new Promise((resolve) => { finish = () => resolve({ stdout: pathOutput() }); }),
+    ]);
+    const guard = new NpxInstallGuard({ run, platform: "linux" });
     const first = guard.ensure(target());
     const second = guard.ensure(target({ OTHER: "1" }));
     expect(guard.state(target())).toBe("installing");
     await vi.waitFor(() => expect(finish).toBeTypeOf("function"));
     finish();
     await Promise.all([first, second]);
-    expect(run).toHaveBeenCalledTimes(1);
+    expect(calls).toEqual([localArgs, probeArgs(SPEC, "linux")]);
   });
 
   it("never clears a folder that became good before it got there", async () => {
@@ -281,7 +391,8 @@ describe("NpxInstallGuard", () => {
   it("says what went wrong in words that aren't mistaken for a sign-in", () => {
     for (const failure of ["offline", "network_blocked", "too_slow", "repair_failed"] as const) {
       const error = new NpxInstallError(failure);
-      expect(error.message).toMatch(/reconnect/i);
+      expect(error.message).toMatch(/turn the connector off and back on in Settings → Connectors/i);
+      expect(error.message).not.toMatch(/reconnect/i);
       expect(isAuthLikeError(error)).toBe(false);
     }
   });
