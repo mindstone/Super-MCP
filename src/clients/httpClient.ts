@@ -1,5 +1,5 @@
 import { RequestQueueProgress } from './requestQueueProgress.js';
-import { relayToolProgress, type ChildToolCallContext } from '../fileReadProtocol.js';
+import { connectorRefused, relayToolProgress, type ChildToolCallContext } from '../fileReadProtocol.js';
 import { ErrorCode, McpError, type ListResourcesResult } from "@modelcontextprotocol/sdk/types.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { SSEClientTransport } from "@modelcontextprotocol/sdk/client/sse.js";
@@ -1067,6 +1067,7 @@ export class HttpMcpClient implements McpClient {
             ...options,
           });
         }, this.client.transport);
+        if (context.connectorDispatch) context.connectorDispatch.refused = connectorRefused(response);
         return response;
       } catch (error) {
         logger.error("Tool call failed", {

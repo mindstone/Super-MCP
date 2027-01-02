@@ -37,8 +37,16 @@ type ProgressContext = { onprogress?: (progress: Progress & { _meta?: Record<str
 export interface ConnectorDispatchEvidence {
   /** The call was sent on: it may have run, so it is never replayed as never dispatched. */
   started: boolean;
+  /** The connector's original error answer says it dispatched nothing. */
+  refused?: boolean;
   /** Sent to a package home, whose own queue comes next and which says when the connector starts. */
   startsRemotely?: boolean;
+}
+
+export function connectorRefused(answer: Record<string, unknown>): boolean {
+  const data = answer.structuredContent;
+  return answer.isError === true && typeof data === 'object' && data !== null && !Array.isArray(data)
+    && 'status' in data && data.status === 'not_executed';
 }
 
 /** Progress `_meta` key telling the caller its call has left every queue and is starting on the connector. A package home advertises it as a capability and sends it to callers whose request carries it. */
@@ -50,6 +58,8 @@ export const CONNECTOR_STARTED_META = 'com.mindstone/connectorStarted';
  */
 export function relayConnectorStart(evidence: ConnectorDispatchEvidence, onprogress: ProgressContext['onprogress']): ConnectorDispatchEvidence {
   return {
+    get refused() { return evidence.refused; },
+    set refused(value) { evidence.refused = value; },
     get started() { return evidence.started; },
     set started(value: boolean) {
       const first = value && !evidence.started;

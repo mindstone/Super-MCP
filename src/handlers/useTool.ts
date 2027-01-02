@@ -1525,7 +1525,7 @@ export async function handleUseTool(...params: Parameters<typeof handleUseToolIm
   const onprogress = dispatch.onprogress ? risingProgress(dispatch.onprogress) : undefined;
   params[4] = { ...context, dispatch: { ...dispatch, connectorDispatch: relayConnectorStart(evidence, onprogress), ...(onprogress ? { onprogress } : {}) } };
   const result = await handleUseToolImpl(...params);
-  if (result.isError === true && !evidence.started) {
+  if (result.isError === true && (!evidence.started || evidence.refused)) {
     result._meta = { ...result._meta, superMcp: { ...result._meta?.superMcp, neverDispatched: true } };
   }
   return result;

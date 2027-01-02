@@ -2,7 +2,7 @@ import { RequestQueueProgress } from './requestQueueProgress.js';
 import type { InputBases } from '../fileReadInputs.js';
 import { effectiveInputBases } from '../fileReadPreflight.js';
 import { FILE_WRITE_MODES } from '../fileWriteProtocol.js';
-import { FILE_READ_MODES, relayToolProgress, type ChildToolCallContext } from '../fileReadProtocol.js';
+import { FILE_READ_MODES, connectorRefused, relayToolProgress, type ChildToolCallContext } from '../fileReadProtocol.js';
 import { ErrorCode, McpError, type ListResourcesResult } from "@modelcontextprotocol/sdk/types.js";
 import { exec } from "child_process";
 import fs from "node:fs";
@@ -1066,6 +1066,7 @@ export class StdioMcpClient implements McpClient {
             ...options,
           });
         }, this.client.transport);
+        if (context.connectorDispatch) context.connectorDispatch.refused = connectorRefused(response);
 
         logger.info("Tool call completed", {
           package_id: this.packageId,

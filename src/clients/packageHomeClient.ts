@@ -1,5 +1,5 @@
 import { expandReadInputs, getReadInputs } from '../fileReadInputs.js';
-import { assertDispatchActive, authorizeReads, childCallContext, CONNECTOR_STARTED_META, DECLARED_FORWARDING, hasReadAuthority, matchesFileVersion, relayToolProgress, standaloneDispatch, type ChildToolCallContext, type ToolDispatchContext } from '../fileReadProtocol.js';
+import { assertDispatchActive, authorizeReads, childCallContext, CONNECTOR_STARTED_META, DECLARED_FORWARDING, hasReadAuthority, matchesFileVersion, connectorRefused, relayToolProgress, standaloneDispatch, type ChildToolCallContext, type ToolDispatchContext } from '../fileReadProtocol.js';
 import { effectiveInputBases } from '../fileReadPreflight.js';
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { DEFAULT_REQUEST_TIMEOUT_MSEC } from "@modelcontextprotocol/sdk/shared/protocol.js";
@@ -173,6 +173,7 @@ export class PackageHomeClient implements McpClient {
       });
     }, this.client.transport));
     // Delivery failures describe an already-finished action; never enter request/replay logic.
+    if (context.connectorDispatch) context.connectorDispatch.refused = connectorRefused(result);
     const clean = stripReturnedFiles(result);
     try { return await installReturnedFiles(result, getWorkspacePath(), context.signal); }
     catch (error) {

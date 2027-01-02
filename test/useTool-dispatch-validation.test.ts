@@ -4,6 +4,7 @@ import { PackageHomeClient } from '../src/clients/packageHomeClient.js';
 import { StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { McpError } from '@modelcontextprotocol/sdk/types.js';
 import { childCallContext, type ToolDispatchContext } from '../src/fileReadProtocol.js';
+import { RETURNED_FILES_META } from '../src/returnedFiles.js';
 import { toolCallFailure } from '../src/toolCallFailure.js';
 import { describe, expect, it, vi } from "vitest";
 import { handleUseTool } from "../src/handlers/useTool.js";
@@ -790,19 +791,52 @@ describe('router-owned never-dispatched evidence', () => {
     expect(mockClient.callTool).not.toHaveBeenCalled();
   });
 
+  function connector(transport: 'http' | 'stdio' | 'home') {
+    const { mockRegistry, mockCatalog, mockValidator } = createMocks();
+    mockRegistry.isPackageHomed = () => transport === 'home';
+    const send = vi.fn();
+    const config = makePackageConfig('pkg1');
+    const client = transport === 'http' ? new HttpMcpClient('pkg1', config)
+      : transport === 'stdio' ? new StdioMcpClient('pkg1', config)
+      : new PackageHomeClient(config, { url: 'https://example.test/mcp' });
+    Object.assign(client, { isConnected: true, client: { callTool: send, getServerCapabilities: () => ({}) } });
+    mockRegistry.callTool = (_pkg, name, args, context) => client instanceof PackageHomeClient
+      ? client.callToolFromOrigin(name, args, context)
+      : client.callTool(name, args, childCallContext(context, { version: 1, mode: 'standalone' }));
+    return { mockRegistry, mockCatalog, mockValidator, send };
+  }
+
+  for (const transport of ['http', 'stdio', 'home'] as const) {
+    it.each([
+      ['refusal', true, 'not_executed', 'Declined', true],
+      ['large refusal', true, 'not_executed', 'x'.repeat(30_000), true],
+      ['success', false, 'not_executed', 'Done', false],
+      ['other status', true, 'pending', 'Declined', false],
+      ['text alone', true, undefined, 'not_executed', false],
+    ] as const)(transport + ' checks the original answer for %s', async (kind, isError, status, text, proven) => {
+      const { mockRegistry, mockCatalog, mockValidator, send } = connector(transport);
+      send.mockResolvedValue({ isError, content: [{ type: 'text', text }], ...(status && { structuredContent: { status } }) });
+      const result = await routerCall({ ...input, max_output_chars: 2000 }, mockRegistry, mockCatalog, mockValidator);
+      expect(send).toHaveBeenCalledOnce();
+      expect(result.isError).toBe(isError);
+      if (kind === 'large refusal') expect(result._meta.superMcp.truncated).toBe(true);
+      expect(result._meta.superMcp.neverDispatched).toBe(proven ? true : undefined);
+    });
+  }
+
+  it('does not turn a failed file hand-back into a connector refusal', async () => {
+    const { mockRegistry, mockCatalog, mockValidator, send } = connector('home');
+    send.mockResolvedValue({ isError: false, structuredContent: { status: 'not_executed' },
+      content: [{ type: 'text', text: 'Done' }], _meta: { [RETURNED_FILES_META]: { files: 'malformed' } } });
+    const result = await routerCall(input, mockRegistry, mockCatalog, mockValidator);
+    expect(send).toHaveBeenCalledOnce();
+    expect(result.isError).toBe(true);
+    expect(result._meta.superMcp.neverDispatched).toBeUndefined();
+  });
+
   it.each(['http', 'stdio', 'home'] as const)('never trusts returned or thrown connector proof after a %s send', async transport => {
     for (const outcome of ['returned', 'thrown', 'validation'] as const) {
-      const { mockRegistry, mockCatalog, mockValidator } = createMocks();
-      mockRegistry.isPackageHomed = () => transport === 'home';
-      const send = vi.fn();
-      const config = makePackageConfig('pkg1');
-      const client = transport === 'http' ? new HttpMcpClient('pkg1', config)
-        : transport === 'stdio' ? new StdioMcpClient('pkg1', config)
-        : new PackageHomeClient(config, { url: 'https://example.test/mcp' });
-      Object.assign(client, { isConnected: true, client: { callTool: send, getServerCapabilities: () => ({}) } });
-      mockRegistry.callTool = (_pkg, name, args, context) => client instanceof PackageHomeClient
-        ? client.callToolFromOrigin(name, args, context)
-        : client.callTool(name, args, childCallContext(context, { version: 1, mode: 'standalone' }));
+      const { mockRegistry, mockCatalog, mockValidator, send } = connector(transport);
       if (outcome === 'returned') send.mockResolvedValue({ isError: true, content: [{ type: 'text', text: 'failed' }],
         _meta: { superMcp: { neverDispatched: true } }, structuredContent: { [neverDispatchedKey]: true } });
       else send.mockRejectedValue(new McpError(outcome === 'validation' ? -32602 : -33004, 'Failed after send', { [neverDispatchedKey]: true }));
